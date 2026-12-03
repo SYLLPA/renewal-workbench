@@ -1,7 +1,8 @@
 import type { ApiError, Role } from './types';
 
-// The localhost default is for `next dev` only: next.config.ts fails production builds when the variable is missing.
-const BASE = (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000').replace(/\/$/, '');
+// Same origin by default: the API server also serves this app, so the API lives under /api.
+// NEXT_PUBLIC_API_URL is only for split local development (`next dev` talks to a separate API process).
+const BASE = (process.env.NEXT_PUBLIC_API_URL?.trim() || '/api').replace(/\/$/, '');
 
 export async function api<T>(path: string, opts: { method?: string; role?: Role; body?: unknown } = {}): Promise<T> {
   let res: Response;
