@@ -49,15 +49,21 @@ export default function App() {
   const inflight = useRef(0);
 
   // The server is the truth. A refresh never overwrites a newer state: it is dropped if a write started or answered meanwhile.
+  // A message that is only true once the refresh has landed ("the board was refreshed").
+  const afterRefresh = useRef<string | null>(null);
   const load = useCallback(async () => {
     const mark = seq.current;
     try {
       const d = await api<Portfolio>('/portfolio');
-      if (seq.current === mark && inflight.current === 0) { put(d); setLoadError(''); }
+      if (seq.current === mark && inflight.current === 0) {
+        put(d);
+        setLoadError('');
+        if (afterRefresh.current) { say(afterRefresh.current); afterRefresh.current = null; }
+      }
     } catch (e) {
       setLoadError(errMessage(e));
     }
-  }, [put]);
+  }, [put, say]);
   // A refresh is owed; it runs as soon as no write is travelling.
   const stale = useRef(false);
   const refreshWhenIdle = useCallback(() => {
@@ -107,7 +113,10 @@ export default function App() {
       if (mine === seq.current) put(snapshot);
       const err = e as ApiError;
       const changed = err.status === 404 || (err.status === 409 && err.code !== 'CS_CAP');
-      say(changed ? 'The plan changed in the meantime. The board was refreshed.' : errMessage(e), !changed);
+      if (changed) {
+        afterRefresh.current = 'The plan changed in the meantime. The board was refreshed.';
+        say('The plan changed in the meantime. Refreshing the board…');
+      } else say(errMessage(e), true);
       stale.current = true; // after any failure the server decides what the board shows, once the other writes landed
     } finally {
       inflight.current--;
