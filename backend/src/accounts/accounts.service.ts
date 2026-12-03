@@ -55,7 +55,7 @@ export class AccountsService implements OnModuleInit {
   reset() {
     return this.lock.run(async () => {
       await this.seed();
-      return this.portfolio();
+      return this.buildPortfolio();
     });
   }
 
@@ -102,7 +102,10 @@ export class AccountsService implements OnModuleInit {
     };
   }
 
-  async portfolio() {
+  /** Reads go through the write lock too, so nobody sees an empty or half-built portfolio during a reset. */
+  portfolio() { return this.lock.run(() => this.buildPortfolio()); }
+
+  private async buildPortfolio() {
     const sampleDay = await this.sampleDay();
     const raws = await this.accounts.find().lean<any[]>();
     const byId = new Map(raws.map((r) => [r._id as string, r]));
@@ -124,7 +127,9 @@ export class AccountsService implements OnModuleInit {
     return (await this.portfolio()).accounts;
   }
 
-  async getAccount(id: string) {
+  getAccount(id: string) { return this.lock.run(() => this.readAccount(id)); }
+
+  private async readAccount(id: string) {
     const sampleDay = await this.sampleDay();
     const raw = await this.accounts.findById(id).lean<any>();
     if (!raw) throw new NotFoundException(`Account "${id}" not found.`);
@@ -176,7 +181,7 @@ export class AccountsService implements OnModuleInit {
     const sampleDay = await this.sampleDay();
     pushLog(raw, sampleDay, ROLE_LABEL[role], res.kind, res.text);
     await this.save(raw);
-    return { message: `${raw.name}: ${res.message}`, portfolio: await this.portfolio() };
+    return { message: `${raw.name}: ${res.message}`, portfolio: await this.buildPortfolio() };
   }
 
   // ---------- plan, hypothesis ----------
@@ -208,7 +213,7 @@ export class AccountsService implements OnModuleInit {
       pushLog(raw, sampleDay, ROLE_LABEL[role], 'plan',
         `Plan saved: ${dto.intervention}, owner ${dto.owner}, follow-up ${dto.followUpDate}${raw.plan.commitment ? `, commitment: ${raw.plan.commitment}` : ''}.${matches ? '' : ' Warning: does not match identified problem.'}`);
       await this.save(raw);
-      return { warnings, account: await this.getAccount(accountId) };
+      return { warnings, account: await this.readAccount(accountId) };
     });
   }
 
@@ -233,7 +238,7 @@ export class AccountsService implements OnModuleInit {
       }];
       pushLog(raw, sampleDay, ROLE_LABEL[role], 'plan', `More information needed: "${missing}". Task assigned to ${dto.owner}, due ${dto.due}. No intervention planned.`);
       await this.save(raw);
-      return { warnings: [] as string[], account: await this.getAccount(accountId) };
+      return { warnings: [] as string[], account: await this.readAccount(accountId) };
     });
   }
 
@@ -244,7 +249,7 @@ export class AccountsService implements OnModuleInit {
       raw.hypothesis = text;
       pushLog(raw, await this.sampleDay(), ROLE_LABEL[role], 'hypothesis', text.trim() ? 'Hypothesis updated (not confirmed).' : 'Hypothesis cleared.');
       await this.save(raw);
-      return this.getAccount(accountId);
+      return this.readAccount(accountId);
     });
   }
 
@@ -262,7 +267,7 @@ export class AccountsService implements OnModuleInit {
       raw.tasks = [...(raw.tasks ?? []), task];
       pushLog(raw, sampleDay, ROLE_LABEL[role], 'task', `Task created for ${dto.assignee === 'cs' ? 'Customer Success' : raw.accountOwner}: ${task.title} (due ${task.due}).`);
       await this.save(raw);
-      return { task, account: await this.getAccount(accountId) };
+      return { task, account: await this.readAccount(accountId) };
     });
   }
 
@@ -276,7 +281,7 @@ export class AccountsService implements OnModuleInit {
       task.doneAt = done ? new Date().toISOString() : null;
       pushLog(raw, await this.sampleDay(), ROLE_LABEL[role], 'task', `Task ${done ? 'done' : 'reopened'}: ${task.title}.`);
       await this.save(raw);
-      return { task, account: await this.getAccount(accountId) };
+      return { task, account: await this.readAccount(accountId) };
     });
   }
 
@@ -304,7 +309,7 @@ export class AccountsService implements OnModuleInit {
       }
       pushLog(raw, sampleDay, ROLE_LABEL[role], 'meeting', `Meeting logged (${dto.date})${created ? `: ${created} task${created > 1 ? 's' : ''} created from agreements` : ''}.`);
       await this.save(raw);
-      return { meeting, tasksCreated: created, account: await this.getAccount(accountId) };
+      return { meeting, tasksCreated: created, account: await this.readAccount(accountId) };
     });
   }
 
@@ -314,7 +319,7 @@ export class AccountsService implements OnModuleInit {
       if (!dto.text || dto.text.trim() === '') fail({ text: 'Write a comment first.' }, 'Nothing was saved.');
       pushLog(raw, await this.sampleDay(), ROLE_LABEL[role], 'comment', dto.text.trim());
       await this.save(raw);
-      return this.getAccount(accountId);
+      return this.readAccount(accountId);
     });
   }
 
@@ -392,7 +397,7 @@ export class AccountsService implements OnModuleInit {
           cleared: [...beforeTypes].filter((t) => !afterTypes.has(t)), raised: [...afterTypes].filter((t) => !beforeTypes.has(t)),
           autoClosedTaskIds: autoClosed,
         },
-        account: await this.getAccount(accountId),
+        account: await this.readAccount(accountId),
       };
     });
   }

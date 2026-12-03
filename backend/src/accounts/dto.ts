@@ -1,4 +1,4 @@
-import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, IsArray } from 'class-validator';
+import { ArrayMaxSize, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, IsArray } from 'class-validator';
 import { INTERVENTIONS } from './rules';
 import { OWNERS } from './seed';
 
@@ -10,6 +10,7 @@ export class SavePlanDto {
   owner: string;
 
   @IsString({ message: 'Follow-up date is required.' })
+  @MaxLength(10, { message: 'Use the format YYYY-MM-DD.' })
   followUpDate: string;
 
   @IsOptional()
@@ -27,6 +28,7 @@ export class InfoRequestDto {
   owner: string;
 
   @IsString({ message: 'Due date is required.' })
+  @MaxLength(10, { message: 'Use the format YYYY-MM-DD.' })
   due: string;
 }
 
@@ -46,6 +48,7 @@ export class CreateTaskDto {
   assignee: string;
 
   @IsString({ message: 'Due date is required.' })
+  @MaxLength(10, { message: 'Use the format YYYY-MM-DD.' })
   due: string;
 }
 
@@ -56,6 +59,7 @@ export class ToggleTaskDto {
 
 export class MeetingDto {
   @IsString({ message: 'Meeting date is required.' })
+  @MaxLength(10, { message: 'Use the format YYYY-MM-DD.' })
   date: string;
 
   @IsOptional()
@@ -69,7 +73,9 @@ export class MeetingDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(10, { message: 'At most 10 agreements per meeting.' })
   @IsString({ each: true })
+  @MaxLength(300, { each: true, message: 'Keep each agreement under 300 characters.' })
   agreements?: string[];
 
   @IsOptional()
@@ -117,11 +123,15 @@ export class UpdateSignalsDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(10)
   @IsString({ each: true })
+  @MaxLength(100, { each: true })
   resolveIssueIds?: string[];
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(10)
   @IsString({ each: true })
+  @MaxLength(100, { each: true })
   reopenIssueIds?: string[];
 }

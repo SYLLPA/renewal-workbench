@@ -332,4 +332,77 @@ describe('Renewal workbench API (e2e)', () => {
       expect(strip(await portfolio())).toEqual(fresh);
     });
   });
+
+  describe('suggestion hygiene and hardening', () => {
+    const mine = async (id: string) => (await portfolio()).items.filter((i: any) => i.accountId === id && !i.parentId).map((i: any) => `${i.lane}:${i.week}:${i.status}:${i.what}`).sort();
+
+    it('a hard account with missing data also gets the owner "Get usage data" suggestion', async () => {
+      await patch('/accounts/ember/signals', 'cs', { adoptionCurrent: null, adoptionUnknownReason: 'report failed' }).expect(200);
+      expect((await account('ember')).evaluation.status).toBe('hard');
+      expect(await mine('ember')).toEqual(['cs:0:suggested:Budget commitment', 'owner:0:suggested:Get usage data']);
+    });
+
+    it('easy -> hard leaves exactly the expected items (no stale owner suggestion), and back again', async () => {
+      expect(await mine('grove')).toEqual(['owner:3:suggested:Training session']);
+      await patch('/accounts/grove/signals', 'cs', { budgetApprovalPending: true }).expect(200);
+      expect(await mine('grove')).toEqual(['cs:3:suggested:Budget commitment']);
+      await patch('/accounts/grove/signals', 'cs', { budgetApprovalPending: false }).expect(200);
+      expect(await mine('grove')).toEqual(['owner:3:suggested:Training session']);
+    });
+
+    it('a handed-over visit on a hard account is not treated as stale', async () => {
+      await post(`/items/${(await item('ember')).id}/owner-only`, 'cs').expect(200);
+      await patch('/accounts/ember/signals', 'cs', { sponsorStatus: 'positive' }).expect(200);
+      expect(await mine('ember')).toEqual(['owner:0:suggested:Budget commitment']);
+    });
+
+    it('a done visit counts as an existing visit: no second suggestion while the account stays hard', async () => {
+      const cove = await item('cove');
+      await post(`/items/${cove.id}/approve`, 'cs').expect(200);
+      await post(`/items/${cove.id}/done`, 'cs').expect(200);
+      await patch('/accounts/cove/signals', 'cs', { budgetApprovalPending: true }).expect(200);
+      expect((await portfolio()).items.filter((i: any) => i.accountId === 'cove' && i.lane === 'cs').map((i: any) => i.status)).toEqual(['done']);
+    });
+
+    it('reads never see an empty portfolio while a reset runs', async () => {
+      const calls = [
+        post('/reset', 'cs'),
+        ...Array.from({ length: 8 }, () => http.get('/portfolio')),
+        post('/reset', 'owner'),
+        ...Array.from({ length: 8 }, () => http.get('/accounts')),
+      ];
+      const res = await Promise.all(calls);
+      for (const r of res) {
+        expect(r.status).toBe(200);
+        const accounts = Array.isArray(r.body) ? r.body : r.body.accounts;
+        expect(accounts).toHaveLength(7);
+      }
+    });
+
+    it('bounds free text: at most 10 agreements of 300 characters, and dates are not essays', async () => {
+      const base = { date: '2026-12-10', notes: 'n' };
+      await post('/accounts/cove/meetings', 'cs', { ...base, agreements: Array.from({ length: 11 }, (_v, i) => `a${i}`) }).expect(400);
+      await post('/accounts/cove/meetings', 'cs', { ...base, agreements: ['x'.repeat(301)] }).expect(400);
+      await post('/accounts/cove/tasks', 'cs', { title: 'T', assignee: 'cs', due: '2026-12-20' + 'x'.repeat(50) }).expect(400);
+      await post('/accounts/cove/comments', 'cs', { text: 'x'.repeat(1001) }).expect(400);
+      await post('/accounts/cove/comments', 'cs', { text: 'x'.repeat(200_000) }).expect(413);
+    });
+
+    it('production requires FRONTEND_ORIGIN and normalises trailing slashes', () => {
+      const origins: unknown[] = [];
+      const fake: any = { useGlobalPipes() {}, enableCors: (o: any) => origins.push(o.origin), enableShutdownHooks() {}, useBodyParser() {} };
+      const saved = { env: process.env.NODE_ENV, origin: process.env.FRONTEND_ORIGIN };
+      try {
+        process.env.NODE_ENV = 'production';
+        delete process.env.FRONTEND_ORIGIN;
+        expect(() => configureApp(fake)).toThrow('FRONTEND_ORIGIN is required');
+        process.env.FRONTEND_ORIGIN = 'https://a.example.com/, https://b.example.com';
+        configureApp(fake);
+        expect(origins[0]).toEqual(['https://a.example.com', 'https://b.example.com']);
+      } finally {
+        process.env.NODE_ENV = saved.env;
+        if (saved.origin === undefined) delete process.env.FRONTEND_ORIGIN; else process.env.FRONTEND_ORIGIN = saved.origin;
+      }
+    });
+  });
 });

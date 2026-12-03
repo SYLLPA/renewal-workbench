@@ -7,6 +7,8 @@ import { CS_CAP, daysBetween, Evaluation, planWeekForDays, WEEKS } from './rules
 
 type Raw = any;
 const ACTIVE = ['suggested', 'approved'];
+const DATA_WHATS = ['Get usage data', 'Get sponsor sentiment'];
+const EASY_WHATS = ['Training session', 'Follow the open issue'];
 
 function hardWhat(ev: Evaluation): string {
   const w: Record<string, string> = { commercial: 'Budget commitment', sponsor: 'Find new sponsor', technical: 'Agree fix date' };
@@ -54,20 +56,35 @@ export class ItemsService {
     const days = daysBetween(sampleDay, raw.renewalDate);
     const renewalWeek = planWeekForDays(days);
     const mine = (await this.items.find({ accountId: raw._id, parentId: null }).lean<any[]>());
-    const csActive = mine.filter((i) => i.lane === 'cs' && i.status !== 'done');
-    const ownerActive = mine.filter((i) => i.lane === 'owner' && ACTIVE.includes(i.status));
     const status = evaluation.status;
+    const hasMissing = evaluation.problems.some((p) => p.type === 'missing-data');
+    const isData = (i: any) => DATA_WHATS.includes(i.what);
+    const isEasy = (i: any) => EASY_WHATS.includes(i.what);
 
-    // Drop stale suggestions (never approved work).
+    // Drop stale suggestions (never approved work). Handed-over visits (owner lane, hard what) are kept on purpose.
     for (const i of mine.filter((x) => x.status === 'suggested')) {
-      const stale = status === 'healthy' || (i.lane === 'cs' && status !== 'hard');
+      const stale =
+        status === 'healthy' ||
+        (i.lane === 'cs' && status !== 'hard') ||
+        (i.lane === 'owner' && isEasy(i) && status !== 'easy') ||
+        (i.lane === 'owner' && isData(i) && !hasMissing);
       if (stale) {
         await this.items.deleteOne({ _id: i._id });
         pushLog(raw, sampleDay, 'System', 'plan', `Suggestion removed (${i.what}, ${this.weekLabel(i.week)}): it no longer applies.`);
       }
     }
+    const left = mine.filter((i) => !(i.status === 'suggested' && (
+      status === 'healthy' || (i.lane === 'cs' && status !== 'hard') || (i.lane === 'owner' && isEasy(i) && status !== 'easy') || (i.lane === 'owner' && isData(i) && !hasMissing))));
 
-    if (status === 'hard' && csActive.length === 0) {
+    // A finished visit counts as an existing visit: no second suggestion appears after "done".
+    const csExisting = left.filter((i) => i.lane === 'cs');
+    const ownerWork = left.filter((i) => i.lane === 'owner' && !isData(i));
+    const dataItems = left.filter((i) => i.lane === 'owner' && isData(i));
+
+    // A visit the manager handed to the owner (Owner only) also covers the hard problem.
+    const handedOver = left.some((i) => i.lane === 'owner' && !isData(i) && !isEasy(i));
+
+    if (status === 'hard' && csExisting.length === 0 && !handedOver) {
       let week = -1;
       for (let w = renewalWeek; w >= 0; w--) {
         if ((await this.csCount(w)) < CS_CAP) { week = w; break; }
@@ -78,12 +95,16 @@ export class ItemsService {
         await this.create({ accountId: raw._id, lane: 'cs', week, status: 'suggested', what: hardWhat(evaluation) });
         pushLog(raw, sampleDay, 'System', 'plan', `Visit suggested for ${this.weekLabel(week)}.`);
       }
-    } else if (status === 'easy' && ownerActive.length === 0 && csActive.length === 0) {
+    } else if (status === 'easy' && ownerWork.length === 0 && csExisting.length === 0) {
       const week = Math.min(renewalWeek, 3);
       await this.create({ accountId: raw._id, lane: 'owner', week, status: 'suggested', what: easyWhat(evaluation) });
       pushLog(raw, sampleDay, 'System', 'plan', `Owner task suggested for ${this.weekLabel(week)}.`);
-    } else if (status === 'needs-info' && ownerActive.length === 0) {
-      await this.create({ accountId: raw._id, lane: 'owner', week: 0, status: 'suggested', what: 'Get usage data' });
+    }
+
+    // Missing data always needs its owner task, whatever the overall status (a hard account can also lack data).
+    if (hasMissing && dataItems.length === 0) {
+      const adoptionUnknown = evaluation.problems.some((p) => p.reasons.some((r) => r.ruleId === 'R-MISSING-ADOPT'));
+      await this.create({ accountId: raw._id, lane: 'owner', week: 0, status: 'suggested', what: adoptionUnknown ? 'Get usage data' : 'Get sponsor sentiment' });
       pushLog(raw, sampleDay, 'System', 'plan', 'Owner task suggested for this week: get the missing data.');
     }
   }
