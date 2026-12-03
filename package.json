@@ -1,0 +1,11 @@
+{
+  "name": "renewal-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "description": "One server: the NestJS API also serves the static Next.js export.",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "npm --prefix frontend ci --include=dev && npm --prefix frontend run build && npm --prefix backend ci --include=dev && npm --prefix backend run build",
+    "start": "node backend/dist/main.js"
+  }
+}

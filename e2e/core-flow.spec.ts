@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-const API = 'http://localhost:4000';
+const API = 'http://localhost:4000/api';
 
 test.beforeEach(async ({ page, request }) => {
   await request.post(`${API}/reset`, { headers: { 'X-Demo-Role': 'cs' } });

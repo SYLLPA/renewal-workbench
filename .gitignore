@@ -10,3 +10,5 @@ coverage/
 *.tsbuildinfo
 test-results/
 playwright-report/
+!.env.development
+out/

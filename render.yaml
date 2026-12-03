@@ -1,13 +1,12 @@
-# Two services, each deployed from its own root folder (rootDir). Both on the free plan.
+# One web service: the NestJS API also serves the static Next.js export (one cold start, no CORS).
 services:
   - type: web
-    name: renewal-workbench-api
+    name: renewal-workbench
     runtime: node
-    plan: free
-    rootDir: backend
-    buildCommand: npm ci --include=dev && npm run build
-    startCommand: node dist/main.js
-    healthCheckPath: /health
+    plan: starter
+    buildCommand: cd frontend && npm ci --include=dev && npm run build && cd ../backend && npm ci --include=dev && npm run build
+    startCommand: node backend/dist/main.js
+    healthCheckPath: /api/health
     autoDeploy: true
     envVars:
       - key: NODE_VERSION
@@ -15,20 +14,4 @@ services:
       - key: NODE_ENV
         value: production
       - key: MONGODB_URI
-        sync: false # secret: set it in the Render dashboard (MongoDB Atlas connection string)
-      - key: FRONTEND_ORIGIN
-        sync: false # public URL of the frontend service, e.g. https://renewal-workbench.onrender.com
-
-  - type: web
-    name: renewal-workbench
-    runtime: node
-    plan: free
-    rootDir: frontend
-    buildCommand: npm ci && npm run build
-    startCommand: npm start
-    autoDeploy: true
-    envVars:
-      - key: NODE_VERSION
-        value: 22
-      - key: NEXT_PUBLIC_API_URL
-        sync: false # public URL of the API service. Needed at BUILD time: redeploy the frontend after changing it.
+        sync: false # secret: MongoDB Atlas connection string, including the database name
