@@ -1,6 +1,6 @@
 import { SEED_ACCOUNTS } from './seed';
 import {
-  addDays, bucketForDays, daysBetween, evaluate, parseDay, Signals,
+  addDays, bucketForDays, daysBetween, evaluate, parseDay, planWeekForDays, Signals,
 } from './rules';
 
 const base: Signals = {
@@ -19,12 +19,12 @@ describe('week buckets', () => {
 });
 
 describe('dates', () => {
-  it('computes day differences', () => expect(daysBetween('2026-06-01', '2026-06-22')).toBe(21));
-  it('adds days', () => expect(addDays('2026-06-01', 30)).toBe('2026-07-01'));
+  it('computes day differences', () => expect(daysBetween('2026-12-03', '2026-12-24')).toBe(21));
+  it('adds days', () => expect(addDays('2026-12-03', 30)).toBe('2027-01-02'));
   it('rejects impossible dates', () => {
     expect(parseDay('2026-02-31')).toBeNull();
     expect(parseDay('2026-6-1')).toBeNull();
-    expect(parseDay('2026-06-01')).not.toBeNull();
+    expect(parseDay('2026-12-03')).not.toBeNull();
   });
 });
 
@@ -99,6 +99,7 @@ describe('seeded accounts', () => {
     drift: { status: 'needs-info', problems: ['missing-data'] },
     ember: { status: 'hard', problems: ['adoption', 'commercial'] },
     field: { status: 'healthy', problems: [] },
+    grove: { status: 'easy', problems: ['adoption'] },
   };
   it.each(Object.keys(expected))('%s', (id) => {
     const e = evaluate(SEED_ACCOUNTS.find((a) => a.id === id)!.signals);
@@ -107,6 +108,23 @@ describe('seeded accounts', () => {
   });
   it('seed days map to the expected columns', () => {
     const cols = Object.fromEntries(SEED_ACCOUNTS.map((a) => [a.id, bucketForDays(a.daysToRenewal)]));
-    expect(cols).toEqual({ atlas: 'later', beacon: 'week-2', cove: 'week-3', drift: 'weeks-4-5', ember: 'this-week', field: 'later' });
+    expect(cols).toEqual({ atlas: 'later', beacon: 'week-2', cove: 'week-3', drift: 'weeks-4-5', ember: 'this-week', field: 'later', grove: 'weeks-4-5' });
+  });
+});
+
+describe('planning weeks', () => {
+  it.each([[0, 0], [7, 0], [8, 1], [14, 1], [15, 2], [21, 2], [22, 3], [60, 3]])('%i days -> week %i', (d, w) => expect(planWeekForDays(d)).toBe(w));
+});
+
+describe('action text and actor', () => {
+  it('says who acts and what, per problem', () => {
+    const ember = evaluate(SEED_ACCOUNTS.find((a) => a.id === 'ember')!.signals).problems;
+    expect(ember.find((p) => p.type === 'commercial')).toMatchObject({ actor: 'cs', action: "Budget not approved: get the sponsor's commitment" });
+    expect(ember.find((p) => p.type === 'adoption')).toMatchObject({ actor: 'owner', action: 'Adoption 35%: run a training session' });
+    const beacon = evaluate(SEED_ACCOUNTS.find((a) => a.id === 'beacon')!.signals).problems;
+    expect(beacon.find((p) => p.type === 'adoption')!.action).toBe('Adoption fell 70% → 20%: re-train users');
+    const drift = evaluate(SEED_ACCOUNTS.find((a) => a.id === 'drift')!.signals).problems[0];
+    expect(drift.actor).toBe('owner-data');
+    expect(drift.action).toContain('Usage unknown (report failed), not 0%');
   });
 });

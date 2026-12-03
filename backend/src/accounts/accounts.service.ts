@@ -1,111 +1,127 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { randomUUID } from 'node:crypto';
-import { CreateInfoRequestDto, CreatePlanDto, UpdatePlanDto, UpdateSignalsDto } from './dto';
+import { fail, LockService, pushLog, Role, ROLE_LABEL, requireRole } from './common';
+import { CommentDto, CreateTaskDto, InfoRequestDto, MeetingDto, SavePlanDto, UpdateSignalsDto } from './dto';
+import { ItemsService } from './items.service';
 import {
-  BucketId, BUCKETS, bucketForDays, bucketLabel, daysBetween, evaluate, Evaluation, INTERVENTIONS,
-  parseDay, ProblemType, routingForProblem, Signals, SLOTS_PER_COLUMN, slotsFor,
+  BUCKETS, bucketForDays, bucketLabel, CS_CAP, daysBetween, evaluate, Evaluation, INTERVENTIONS, parseDay,
+  planWeekForDays, routingForProblem, Signals, WEEKS,
 } from './rules';
-import { MANAGER, OWNERS, renewalDateFor, SAMPLE_DAY, SEED_ACCOUNTS } from './seed';
+import { OWNERS, renewalDateFor, SAMPLE_DAY, SEED_ACCOUNTS } from './seed';
 
 const STATUS_LABEL = { hard: 'Hard', 'needs-info': 'Needs info', easy: 'Easy', healthy: 'Healthy' } as const;
-const OPEN_PLAN = (p: any) => p.status === 'planned' || p.status === 'in-progress';
-const OCCUPIES_SLOT = (p: any) => p.kind === 'intervention' && p.deliveryMode === 'in-person' && p.status !== 'cancelled';
-
-function fail(errors: Record<string, string>, message = 'Please fix the highlighted fields. Nothing was saved.'): never {
-  throw new BadRequestException({ statusCode: 400, message, errors });
-}
+const SYSTEM = 'System';
 
 @Injectable()
 export class AccountsService implements OnModuleInit {
-  /** Single-instance mutex: serialises writes so the slot limit cannot be raced. */
-  private chain: Promise<unknown> = Promise.resolve();
-
   constructor(
     @InjectModel('Account') private readonly accounts: Model<any>,
     @InjectModel('Meta') private readonly meta: Model<any>,
+    private readonly items: ItemsService,
+    private readonly lock: LockService,
   ) {}
 
   async onModuleInit() {
     if ((await this.accounts.countDocuments()) === 0) await this.seed();
   }
 
-  private serialize<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.chain.then(fn, fn);
-    this.chain = run.catch(() => undefined);
-    return run;
-  }
+  // ---------- seed / reset ----------
 
   private async seed() {
+    const day = SAMPLE_DAY;
     await this.accounts.deleteMany({});
     await this.meta.deleteMany({});
-    await this.meta.create({ _id: 'meta', sampleDay: SAMPLE_DAY });
-    await this.accounts.insertMany(
-      SEED_ACCOUNTS.map((s) => ({
-        _id: s.id,
-        name: s.name,
-        acvUsd: s.acvUsd,
-        renewalDate: renewalDateFor(s),
-        accountOwner: s.accountOwner,
-        signals: structuredClone(s.signals),
-        hypothesis: '',
-        plans: [],
-        log: [{ at: new Date().toISOString(), actor: 'system', text: `Seeded demo data (sample day ${SAMPLE_DAY}).` }],
-      })),
-    );
+    await this.items.clear();
+    await this.meta.create({ _id: 'meta', sampleDay: day });
+    const raws = SEED_ACCOUNTS.map((s) => {
+      const raw: any = {
+        _id: s.id, name: s.name, acvUsd: s.acvUsd, renewalDate: renewalDateFor(s), accountOwner: s.accountOwner,
+        signals: structuredClone(s.signals), hypothesis: s.hypothesis ?? '', plan: null, tasks: [],
+        meetings: (s.meetings ?? []).map((m) => ({ id: randomUUID(), ...m, createdAt: new Date().toISOString() })),
+        log: [],
+      };
+      pushLog(raw, day, SYSTEM, 'system', `Account loaded (data as of ${day}).`);
+      return { raw, days: s.daysToRenewal };
+    });
+    // Nearest renewals first so they get the earliest free slots.
+    for (const { raw } of [...raws].sort((a, b) => a.days - b.days)) {
+      await this.items.ensureSuggestions(raw, evaluate(raw.signals), day);
+    }
+    await this.accounts.insertMany(raws.map((r) => r.raw));
   }
 
   reset() {
-    return this.serialize(async () => {
+    return this.lock.run(async () => {
       await this.seed();
       return this.portfolio();
     });
   }
+
+  // ---------- read models ----------
 
   private async sampleDay(): Promise<string> {
     const m = await this.meta.findById('meta').lean<any>();
     return m?.sampleDay ?? SAMPLE_DAY;
   }
 
-  // ---------- read models ----------
-
   private view(raw: any, sampleDay: string) {
     const days = daysBetween(sampleDay, raw.renewalDate);
     const bucket = bucketForDays(days);
-    const evaluation = evaluate(raw.signals as Signals);
+    const evaluation: Evaluation = evaluate(raw.signals as Signals);
     return {
       id: raw._id as string,
       name: raw.name as string,
       acvUsd: raw.acvUsd as number,
       renewalDate: raw.renewalDate as string,
       daysToRenewal: days,
+      renewalWeek: planWeekForDays(days),
       bucket,
       bucketLabel: bucketLabel(bucket),
       accountOwner: raw.accountOwner as string,
       signals: raw.signals,
       evaluation: {
         ...evaluation,
-        problems: evaluation.problems.map((p) => ({
-          ...p,
-          recommendedIntervention: INTERVENTIONS[p.type],
-          routing: routingForProblem(p.difficulty),
-        })),
+        problems: evaluation.problems.map((p) => ({ ...p, recommendedIntervention: INTERVENTIONS[p.type], routing: routingForProblem(p.difficulty) })),
       },
       hypothesis: raw.hypothesis ?? '',
-      plans: raw.plans ?? [],
+      plan: raw.plan ?? null,
+      tasks: [...(raw.tasks ?? [])].sort((a: any, b: any) => a.due.localeCompare(b.due)),
+      meetings: [...(raw.meetings ?? [])].sort((a: any, b: any) => b.date.localeCompare(a.date)),
       log: [...(raw.log ?? [])].reverse(),
     };
   }
 
-  private async all() {
+  private itemView(i: any, byId: Map<string, any>, sampleDay: string) {
+    const acc = byId.get(i.accountId);
+    return {
+      id: i._id as string, accountId: i.accountId as string, accountName: acc?.name as string, owner: acc?.accountOwner as string,
+      lane: i.lane as 'cs' | 'owner', week: i.week as number, status: i.status as string, what: i.what as string,
+      parentId: (i.parentId ?? null) as string | null, renewalWeek: planWeekForDays(daysBetween(sampleDay, acc.renewalDate)),
+    };
+  }
+
+  async portfolio() {
     const sampleDay = await this.sampleDay();
     const raws = await this.accounts.find().lean<any[]>();
-    return { sampleDay, raws, views: raws.map((r) => this.view(r, sampleDay)) };
+    const byId = new Map(raws.map((r) => [r._id as string, r]));
+    const items = await this.items.list();
+    const views = raws.map((r) => this.view(r, sampleDay)).sort((a, b) => a.daysToRenewal - b.daysToRenewal);
+    return {
+      sampleDay,
+      csCap: CS_CAP,
+      weeks: WEEKS.map((label, index) => ({ index, label })),
+      buckets: BUCKETS,
+      owners: OWNERS,
+      interventions: INTERVENTIONS,
+      items: items.map((i) => this.itemView(i, byId, sampleDay)),
+      accounts: views,
+    };
   }
 
   async listAccounts() {
-    return (await this.all()).views;
+    return (await this.portfolio()).accounts;
   }
 
   async getAccount(id: string) {
@@ -113,53 +129,6 @@ export class AccountsService implements OnModuleInit {
     const raw = await this.accounts.findById(id).lean<any>();
     if (!raw) throw new NotFoundException(`Account "${id}" not found.`);
     return this.view(raw, sampleDay);
-  }
-
-  private slotBoard(raws: any[], sampleDay: string) {
-    const used = new Map<BucketId, { accountId: string; accountName: string; planId: string; followUpDate: string; intervention: string }[]>();
-    for (const r of raws) {
-      for (const p of r.plans ?? []) {
-        if (!OCCUPIES_SLOT(p)) continue;
-        const b = bucketForDays(daysBetween(sampleDay, p.followUpDate));
-        const list = used.get(b) ?? [];
-        list.push({ accountId: r._id, accountName: r.name, planId: p.id, followUpDate: p.followUpDate, intervention: p.intervention });
-        used.set(b, list);
-      }
-    }
-    return { used };
-  }
-
-  async portfolio() {
-    const { sampleDay, raws, views } = await this.all();
-    const { used } = this.slotBoard(raws, sampleDay);
-    return {
-      sampleDay,
-      slotsPerColumn: SLOTS_PER_COLUMN,
-      columns: BUCKETS.map((b) => {
-        const taken = used.get(b.id) ?? [];
-        return {
-          id: b.id,
-          label: b.label,
-          capacity: b.slots,
-          used: taken.length,
-          slots: Array.from({ length: b.slots }, (_v, i) => taken[i] ?? null),
-          overCapacity: taken.length > b.slots,
-          accountIds: views.filter((v) => v.bucket === b.id).map((v) => v.id),
-        };
-      }),
-      accounts: views,
-    };
-  }
-
-  meta_() {
-    return this.sampleDay().then((sampleDay) => ({
-      sampleDay,
-      owners: OWNERS,
-      manager: MANAGER,
-      interventions: INTERVENTIONS,
-      slotsPerColumn: SLOTS_PER_COLUMN,
-      buckets: BUCKETS.map((b) => ({ id: b.id, label: b.label, slots: b.slots })),
-    }));
   }
 
   // ---------- helpers ----------
@@ -170,156 +139,180 @@ export class AccountsService implements OnModuleInit {
     return raw;
   }
 
-  private log(raw: any, actor: string, text: string) {
-    raw.log = [...(raw.log ?? []), { at: new Date().toISOString(), actor, text }];
+  private save(raw: any) {
+    return this.accounts.replaceOne({ _id: raw._id }, raw);
   }
 
-  private async save(raw: any) {
-    await this.accounts.replaceOne({ _id: raw._id }, raw);
+  /** Date rule shared by plan follow-up, task due and information-request due: required, real, within [sample day, renewal]. */
+  private checkDue(errors: Record<string, string>, field: string, value: string | undefined, sampleDay: string, renewalDate: string, label: string) {
+    const t = value ? parseDay(value) : null;
+    if (!value || value.trim() === '') errors[field] = `${label} is required.`;
+    else if (t === null) errors[field] = `${label} must be a real date (YYYY-MM-DD).`;
+    else if (value < sampleDay) errors[field] = `${label} cannot be in the past. Data is as of ${sampleDay}.`;
+    else if (value > renewalDate) errors[field] = `${label} must be on or before the renewal date (${renewalDate}). Later than that cannot influence the renewal.`;
   }
 
-  /** Follow-up date rules: required, a real date, not before the sample day, not after renewal. */
-  private checkFollowUp(errors: Record<string, string>, value: string, sampleDay: string, renewalDate: string, label: string) {
-    const t = parseDay(value ?? '');
-    if (!value || value.trim() === '') {
-      errors.followUpDate = `${label} is required.`;
-    } else if (t === null) {
-      errors.followUpDate = `${label} must be a real date in YYYY-MM-DD format.`;
-    } else if (value < sampleDay) {
-      errors.followUpDate = `${label} cannot be in the past. Data is as of ${sampleDay}, so use ${sampleDay} or later.`;
-    } else if (value > renewalDate) {
-      errors.followUpDate = `${label} cannot be after the renewal date (${renewalDate}). A follow-up after renewal cannot influence it.`;
-    }
-  }
+  // ---------- weekly plan actions ----------
 
-  // ---------- plans ----------
-
-  createPlan(accountId: string, dto: CreatePlanDto) {
-    return this.serialize(async () => {
-      const raw = await this.load(accountId);
-      const sampleDay = await this.sampleDay();
-      const evaluation = evaluate(raw.signals);
-      const errors: Record<string, string> = {};
-      const warnings: string[] = [];
-
-      const problem = evaluation.problems.find((p) => p.type === dto.problemType);
-      if (dto.problemType === 'missing-data') {
-        errors.problemType = 'Missing data is not an intervention. Use "More information needed" so the account owner gets a task to obtain it.';
-      } else if (!problem) {
-        errors.problemType = `${raw.name} has no active ${dto.problemType} problem to plan for.`;
-      }
-      this.checkFollowUp(errors, dto.followUpDate, sampleDay, raw.renewalDate, 'Follow-up date');
-      if (problem?.difficulty === 'easy' && dto.deliveryMode === 'in-person') {
-        errors.deliveryMode = 'Easy problems are executed by the account owner; the manager only tracks them. Choose owner follow-through.';
-      }
-      if (Object.keys(errors).length) fail(errors);
-
-      const matches = INTERVENTIONS[dto.problemType as ProblemType] === dto.intervention;
-      if (!matches) {
-        warnings.push(`Intervention "${dto.intervention}" does not match identified problem (${dto.problemType}). Suggested: "${INTERVENTIONS[dto.problemType as ProblemType]}".`);
-      }
-      if (problem!.difficulty === 'hard' && dto.deliveryMode === 'owner') {
-        warnings.push('This is a hard problem: it is normally handled by the manager in person. Saved as owner follow-through.');
-      }
-
-      if (dto.deliveryMode === 'in-person') {
-        const existing = (raw.plans ?? []).find((p: any) => OCCUPIES_SLOT(p));
-        if (existing) {
-          throw new ConflictException({
-            statusCode: 409, code: 'ACCOUNT_ALREADY_HAS_SLOT',
-            message: `${raw.name} already has an in-person plan (${existing.intervention}, ${existing.followUpDate}). One in-person slot per account: cancel it first.`,
-          });
-        }
-        const bucket = bucketForDays(daysBetween(sampleDay, dto.followUpDate));
-        if (slotsFor(bucket) === 0) {
-          throw new ConflictException({
-            statusCode: 409, code: 'NO_SLOTS_IN_WINDOW',
-            message: `In-person slots are planned only up to 35 days out. ${dto.followUpDate} falls in "${bucketLabel(bucket)}". Pick an earlier date or choose owner follow-through.`,
-          });
-        }
-        const { raws } = await this.all();
-        const taken = (this.slotBoard(raws, sampleDay).used.get(bucket) ?? []);
-        if (taken.length >= slotsFor(bucket)) {
-          throw new ConflictException({
-            statusCode: 409, code: 'SLOT_LIMIT',
-            message: `No in-person slots left in "${bucketLabel(bucket)}": both are used by ${taken.map((t) => `${t.accountName} (${t.followUpDate})`).join(' and ')}. Cancel one of those plans, move the date to another week, or choose owner follow-through.`,
-            column: bucket,
-          });
-        }
-      }
-
-      const plan = {
-        id: randomUUID(), kind: 'intervention', problemType: dto.problemType, intervention: dto.intervention,
-        deliveryMode: dto.deliveryMode, owner: dto.owner, followUpDate: dto.followUpDate, status: dto.status,
-        missing: null, matchesProblem: matches, outcomeNote: null, createdAt: new Date().toISOString(), completedAt: null,
-      };
-      raw.plans = [...(raw.plans ?? []), plan];
-      this.log(raw, MANAGER, `Saved plan "${plan.intervention}" (${plan.deliveryMode === 'in-person' ? 'in-person slot' : 'owner follow-through'}), owner ${plan.owner}, follow-up ${plan.followUpDate}.`);
-      await this.save(raw);
-      return { plan, warnings, account: await this.getAccount(accountId) };
+  async itemAction(id: string, action: 'approve' | 'owner-only' | 'needs-cs' | 'accept' | 'decline' | 'done', role: Role) {
+    return this.lock.run(async () => {
+      const res =
+        action === 'approve' ? await this.items.approve(id, role)
+        : action === 'owner-only' ? await this.items.ownerOnly(id, role)
+        : action === 'needs-cs' ? await this.items.needsCs(id, role)
+        : action === 'accept' ? await this.items.respond(id, role, true)
+        : action === 'decline' ? await this.items.respond(id, role, false)
+        : await this.items.done(id, role);
+      return this.afterItem(res, role);
     });
   }
 
-  createInfoRequest(accountId: string, dto: CreateInfoRequestDto) {
-    return this.serialize(async () => {
+  moveItem(id: string, week: number, role: Role) {
+    return this.lock.run(async () => this.afterItem(await this.items.move(id, week, role), role));
+  }
+
+  private async afterItem(res: { accountId: string; text: string; kind: string; message: string }, role: Role) {
+    const raw = await this.load(res.accountId);
+    const sampleDay = await this.sampleDay();
+    pushLog(raw, sampleDay, ROLE_LABEL[role], res.kind, res.text);
+    await this.save(raw);
+    return { message: `${raw.name}: ${res.message}`, portfolio: await this.portfolio() };
+  }
+
+  // ---------- plan, hypothesis ----------
+
+  savePlan(accountId: string, dto: SavePlanDto, role: Role) {
+    return this.lock.run(async () => {
+      requireRole(role, 'cs', 'save the plan');
       const raw = await this.load(accountId);
       const sampleDay = await this.sampleDay();
-      const evaluation = evaluate(raw.signals);
+      const ev = evaluate(raw.signals);
+      const errors: Record<string, string> = {};
+      this.checkDue(errors, 'followUpDate', dto.followUpDate, sampleDay, raw.renewalDate, 'Follow-up date');
+      if (Object.keys(errors).length) fail(errors);
+
+      const warnings: string[] = [];
+      const matches = ev.problems.some((p) => INTERVENTIONS[p.type] === dto.intervention);
+      if (!matches) {
+        const suggested = ev.problems.map((p) => INTERVENTIONS[p.type]);
+        warnings.push(
+          suggested.length
+            ? `"${dto.intervention}" does not match identified problem (${ev.problems.map((p) => p.type).join(', ')}). Suggested: ${suggested.join(' / ')}.`
+            : `"${dto.intervention}" does not match identified problem: ${raw.name} has no active problem right now.`,
+        );
+      }
+      raw.plan = {
+        kind: 'intervention', intervention: dto.intervention, owner: dto.owner, followUpDate: dto.followUpDate,
+        commitment: (dto.commitment ?? '').trim(), missing: null, matchesProblem: matches, savedAt: new Date().toISOString(),
+      };
+      pushLog(raw, sampleDay, ROLE_LABEL[role], 'plan',
+        `Plan saved: ${dto.intervention}, owner ${dto.owner}, follow-up ${dto.followUpDate}${raw.plan.commitment ? `, commitment: ${raw.plan.commitment}` : ''}.${matches ? '' : ' Warning: does not match identified problem.'}`);
+      await this.save(raw);
+      return { warnings, account: await this.getAccount(accountId) };
+    });
+  }
+
+  saveInfoRequest(accountId: string, dto: InfoRequestDto, role: Role) {
+    return this.lock.run(async () => {
+      requireRole(role, 'cs', 'record a "More information needed" request');
+      const raw = await this.load(accountId);
+      const sampleDay = await this.sampleDay();
+      const ev = evaluate(raw.signals);
       const errors: Record<string, string> = {};
       if (!dto.missing || dto.missing.trim().length < 5) errors.missing = 'Describe what information is missing (at least 5 characters).';
-      if (!evaluation.problems.some((p) => p.type === 'missing-data')) {
-        errors.missing = `${raw.name} has no missing data right now, so there is nothing to request.`;
-      }
-      if (dto.owner !== raw.accountOwner) {
-        errors.owner = `More-information tasks belong to the account owner. ${raw.name}'s owner is ${raw.accountOwner}.`;
-      }
-      this.checkFollowUp(errors, dto.followUpDate, sampleDay, raw.renewalDate, 'Due date');
-      if ((raw.plans ?? []).some((p: any) => p.kind === 'info-request' && OPEN_PLAN(p))) {
-        errors.missing = errors.missing ?? `${raw.name} already has an open information request.`;
-      }
+      else if (!ev.problems.some((p) => p.type === 'missing-data')) errors.missing = `${raw.name} has no missing data right now, so there is nothing to request.`;
+      if (dto.owner !== raw.accountOwner) errors.owner = `The information task belongs to the account owner. ${raw.name}'s owner is ${raw.accountOwner}.`;
+      this.checkDue(errors, 'due', dto.due, sampleDay, raw.renewalDate, 'Due date');
       if (Object.keys(errors).length) fail(errors);
 
-      const plan = {
-        id: randomUUID(), kind: 'info-request', problemType: 'missing-data', intervention: INTERVENTIONS['missing-data'],
-        deliveryMode: 'owner', owner: dto.owner, followUpDate: dto.followUpDate, status: 'planned',
-        missing: dto.missing.trim(), matchesProblem: true, outcomeNote: null, createdAt: new Date().toISOString(), completedAt: null,
-      };
-      raw.plans = [...(raw.plans ?? []), plan];
-      this.log(raw, MANAGER, `More information needed: "${plan.missing}". Task assigned to ${plan.owner}, due ${plan.followUpDate}. No intervention planned.`);
+      const missing = dto.missing.trim();
+      raw.plan = { kind: 'info-request', intervention: INTERVENTIONS['missing-data'], owner: dto.owner, followUpDate: dto.due, commitment: '', missing, matchesProblem: true, savedAt: new Date().toISOString() };
+      raw.tasks = [...(raw.tasks ?? []), {
+        id: randomUUID(), title: `Get data: ${missing}`, assignee: 'owner', due: dto.due, done: false, source: 'info-request',
+        createdAt: new Date().toISOString(), doneAt: null,
+      }];
+      pushLog(raw, sampleDay, ROLE_LABEL[role], 'plan', `More information needed: "${missing}". Task assigned to ${dto.owner}, due ${dto.due}. No intervention planned.`);
       await this.save(raw);
-      return { plan, warnings: [] as string[], account: await this.getAccount(accountId) };
+      return { warnings: [] as string[], account: await this.getAccount(accountId) };
     });
   }
 
-  updatePlan(accountId: string, planId: string, dto: UpdatePlanDto) {
-    return this.serialize(async () => {
-      const raw = await this.load(accountId);
-      const plan = (raw.plans ?? []).find((p: any) => p.id === planId);
-      if (!plan) throw new NotFoundException('Plan not found.');
-      const errors: Record<string, string> = {};
-      if (!OPEN_PLAN(plan)) errors.status = `This plan is already ${plan.status}.`;
-      if (dto.status === undefined && dto.outcomeNote === undefined) errors.status = 'Nothing to update.';
-      if (dto.status === 'cancelled' && dto.actor === 'owner') errors.status = 'Only the manager can cancel a plan.';
-      if (dto.status === 'done' && (!dto.outcomeNote || dto.outcomeNote.trim() === '')) {
-        errors.outcomeNote = 'Add an outcome note before marking the plan done.';
-      }
-      if (Object.keys(errors).length) fail(errors);
-
-      const who = dto.actor === 'owner' ? `${plan.owner} (simulated owner)` : MANAGER;
-      if (dto.status) plan.status = dto.status;
-      if (dto.outcomeNote !== undefined) plan.outcomeNote = dto.outcomeNote.trim();
-      if (dto.status === 'done') plan.completedAt = new Date().toISOString();
-      this.log(raw, who, `Plan "${plan.intervention}" -> ${plan.status}${dto.status === 'done' ? `. Outcome: ${plan.outcomeNote}` : ''}.`);
-      await this.save(raw);
-      return { plan, account: await this.getAccount(accountId) };
-    });
-  }
-
-  setHypothesis(accountId: string, text: string) {
-    return this.serialize(async () => {
+  setHypothesis(accountId: string, text: string, role: Role) {
+    return this.lock.run(async () => {
+      requireRole(role, 'cs', 'edit the hypothesis');
       const raw = await this.load(accountId);
       raw.hypothesis = text;
-      this.log(raw, MANAGER, text.trim() ? 'Updated hypothesis (not confirmed).' : 'Cleared hypothesis.');
+      pushLog(raw, await this.sampleDay(), ROLE_LABEL[role], 'hypothesis', text.trim() ? 'Hypothesis updated (not confirmed).' : 'Hypothesis cleared.');
+      await this.save(raw);
+      return this.getAccount(accountId);
+    });
+  }
+
+  // ---------- tasks, meetings, comments ----------
+
+  createTask(accountId: string, dto: CreateTaskDto, role: Role) {
+    return this.lock.run(async () => {
+      const raw = await this.load(accountId);
+      const sampleDay = await this.sampleDay();
+      const errors: Record<string, string> = {};
+      if (!dto.title || dto.title.trim() === '') errors.title = 'Task title is required.';
+      this.checkDue(errors, 'due', dto.due, sampleDay, raw.renewalDate, 'Due date');
+      if (Object.keys(errors).length) fail(errors);
+      const task = { id: randomUUID(), title: dto.title.trim(), assignee: dto.assignee, due: dto.due, done: false, source: 'manual', createdAt: new Date().toISOString(), doneAt: null };
+      raw.tasks = [...(raw.tasks ?? []), task];
+      pushLog(raw, sampleDay, ROLE_LABEL[role], 'task', `Task created for ${dto.assignee === 'cs' ? 'Customer Success' : raw.accountOwner}: ${task.title} (due ${task.due}).`);
+      await this.save(raw);
+      return { task, account: await this.getAccount(accountId) };
+    });
+  }
+
+  toggleTask(accountId: string, taskId: string, done: boolean, role: Role) {
+    return this.lock.run(async () => {
+      const raw = await this.load(accountId);
+      const task = (raw.tasks ?? []).find((t: any) => t.id === taskId);
+      if (!task) throw new NotFoundException('Task not found.');
+      requireRole(role, task.assignee as Role, 'tick this task. It is assigned to the other role, and only the assignee can mark it done or reopen it');
+      task.done = done;
+      task.doneAt = done ? new Date().toISOString() : null;
+      pushLog(raw, await this.sampleDay(), ROLE_LABEL[role], 'task', `Task ${done ? 'done' : 'reopened'}: ${task.title}.`);
+      await this.save(raw);
+      return { task, account: await this.getAccount(accountId) };
+    });
+  }
+
+  createMeeting(accountId: string, dto: MeetingDto, role: Role) {
+    return this.lock.run(async () => {
+      const raw = await this.load(accountId);
+      const sampleDay = await this.sampleDay();
+      const errors: Record<string, string> = {};
+      if (!dto.date || parseDay(dto.date) === null) errors.date = 'Meeting date is required (a real date).';
+      else if (dto.date > raw.renewalDate) errors.date = `Meeting date cannot be after the renewal date (${raw.renewalDate}).`;
+      if (!dto.notes || dto.notes.trim() === '') errors.notes = 'Describe what was discussed.';
+      if (Object.keys(errors).length) fail(errors);
+
+      const agreements = (dto.agreements ?? []).map((a) => a.trim()).filter(Boolean);
+      const meeting = { id: randomUUID(), date: dto.date, attendees: (dto.attendees ?? '').trim(), notes: dto.notes.trim(), agreements, createdAt: new Date().toISOString() };
+      raw.meetings = [...(raw.meetings ?? []), meeting];
+      let created = 0;
+      if (dto.createTasks && agreements.length) {
+        // Agreements become tasks for the person logging the meeting. The due date is the meeting date, kept inside [sample day, renewal].
+        const due = dto.date < sampleDay ? sampleDay : dto.date;
+        for (const a of agreements) {
+          raw.tasks = [...(raw.tasks ?? []), { id: randomUUID(), title: a, assignee: role, due, done: false, source: 'meeting', createdAt: new Date().toISOString(), doneAt: null }];
+          created++;
+        }
+      }
+      pushLog(raw, sampleDay, ROLE_LABEL[role], 'meeting', `Meeting logged (${dto.date})${created ? `: ${created} task${created > 1 ? 's' : ''} created from agreements` : ''}.`);
+      await this.save(raw);
+      return { meeting, tasksCreated: created, account: await this.getAccount(accountId) };
+    });
+  }
+
+  addComment(accountId: string, dto: CommentDto, role: Role) {
+    return this.lock.run(async () => {
+      const raw = await this.load(accountId);
+      if (!dto.text || dto.text.trim() === '') fail({ text: 'Write a comment first.' }, 'Nothing was saved.');
+      pushLog(raw, await this.sampleDay(), ROLE_LABEL[role], 'comment', dto.text.trim());
       await this.save(raw);
       return this.getAccount(accountId);
     });
@@ -327,9 +320,11 @@ export class AccountsService implements OnModuleInit {
 
   // ---------- signals ----------
 
-  updateSignals(accountId: string, dto: UpdateSignalsDto) {
-    return this.serialize(async () => {
+  updateSignals(accountId: string, dto: UpdateSignalsDto, role: Role) {
+    return this.lock.run(async () => {
+      requireRole(role, 'cs', 'update signals or resolve issues');
       const raw = await this.load(accountId);
+      const sampleDay = await this.sampleDay();
       const before: Evaluation = evaluate(raw.signals);
       const s = raw.signals as Signals;
       const errors: Record<string, string> = {};
@@ -339,10 +334,12 @@ export class AccountsService implements OnModuleInit {
       if (dto.adoptionCurrent !== undefined) {
         if (dto.adoptionCurrent === null) {
           const reason = (dto.adoptionUnknownReason ?? '').trim();
-          if (!reason) errors.adoptionUnknownReason = 'Say why adoption is unknown (for example: reporting failed). Unknown is never recorded as 0.';
-          s.adoptionCurrent = null;
-          s.adoptionUnknownReason = reason || null;
-          if (!errors.adoptionUnknownReason) causes.push('adoption became unknown');
+          if (!reason) errors.adoptionUnknownReason = 'Say why adoption is unknown (for example: report failed). Unknown is never recorded as 0.';
+          else {
+            s.adoptionCurrent = null;
+            s.adoptionUnknownReason = reason;
+            causes.push('adoption became unknown');
+          }
         } else {
           s.adoptionCurrent = dto.adoptionCurrent;
           s.adoptionUnknownReason = null;
@@ -360,10 +357,7 @@ export class AccountsService implements OnModuleInit {
       for (const [ids, to] of [[dto.resolveIssueIds, 'resolved'], [dto.reopenIssueIds, 'open']] as const) {
         for (const issueId of ids ?? []) {
           const issue = s.issues.find((i) => i.id === issueId);
-          if (!issue) {
-            errors.issues = `Issue "${issueId}" does not exist on ${raw.name}.`;
-            continue;
-          }
+          if (!issue) { errors.issues = `Issue "${issueId}" does not exist on ${raw.name}.`; continue; }
           issue.status = to;
           causes.push(to === 'resolved'
             ? (issue.severity === 'critical' ? 'the critical issue was resolved' : `the issue "${issue.title}" was resolved`)
@@ -376,37 +370,30 @@ export class AccountsService implements OnModuleInit {
       const after = evaluate(s);
       const beforeTypes = new Set(before.problems.map((p) => p.type));
       const afterTypes = new Set(after.problems.map((p) => p.type));
-      const cleared = [...beforeTypes].filter((t) => !afterTypes.has(t));
-      const raised = [...afterTypes].filter((t) => !beforeTypes.has(t));
       const causeText = causes.join(' and ');
       const message = before.status !== after.status
         ? `${raw.name}: ${STATUS_LABEL[before.status]} → ${STATUS_LABEL[after.status]} because ${causeText}.`
         : `${raw.name}: status unchanged (${STATUS_LABEL[after.status]}) after ${causeText}.`;
 
-      // A fulfilled info request closes itself once the missing data is present.
+      // A "More information needed" task closes itself once the data is present.
       const autoClosed: string[] = [];
       if (!afterTypes.has('missing-data')) {
-        for (const p of raw.plans ?? []) {
-          if (p.kind === 'info-request' && OPEN_PLAN(p)) {
-            p.status = 'done';
-            p.outcomeNote = 'Auto-closed: the missing data is now present.';
-            p.completedAt = new Date().toISOString();
-            autoClosed.push(p.id);
-          }
+        for (const t of raw.tasks ?? []) {
+          if (t.source === 'info-request' && !t.done) { t.done = true; t.doneAt = new Date().toISOString(); autoClosed.push(t.id); }
         }
       }
-      // Open intervention plans whose problem no longer exists are flagged for review, not silently closed.
-      const plansToReview = (raw.plans ?? [])
-        .filter((p: any) => p.kind === 'intervention' && OPEN_PLAN(p) && !afterTypes.has(p.problemType))
-        .map((p: any) => p.id);
-
-      this.log(raw, MANAGER, `${message}${autoClosed.length ? ' Information request closed automatically.' : ''}${plansToReview.length ? ' Review open plans whose problem is gone.' : ''}`);
+      pushLog(raw, sampleDay, ROLE_LABEL[role], 'status',
+        `${before.status !== after.status ? 'Status changed: ' : ''}${message.replace(`${raw.name}: `, '')}${autoClosed.length ? ' The "More information needed" task was closed automatically.' : ''}`);
+      await this.items.ensureSuggestions(raw, after, sampleDay);
       await this.save(raw);
       return {
-        notice: { message, from: before.status, to: after.status, changed: before.status !== after.status, cleared, raised, autoClosedPlanIds: autoClosed, plansToReview },
+        notice: {
+          message, from: before.status, to: after.status, changed: before.status !== after.status,
+          cleared: [...beforeTypes].filter((t) => !afterTypes.has(t)), raised: [...afterTypes].filter((t) => !beforeTypes.has(t)),
+          autoClosedTaskIds: autoClosed,
+        },
         account: await this.getAccount(accountId),
       };
     });
   }
 }
-

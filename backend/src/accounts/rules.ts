@@ -41,9 +41,15 @@ export interface Check {
   text: string;
 }
 
+export type Actor = 'cs' | 'owner' | 'owner-data';
+
 export interface Problem {
   type: ProblemType;
   difficulty: Difficulty;
+  /** Short, human action line for board cards, e.g. "Adoption 35%: run a training session". */
+  action: string;
+  /** Who acts: hard -> Customer Success, easy -> account owner, missing data -> owner gets the data. */
+  actor: Actor;
   /** Rule citations with the exact signal values that triggered them. */
   reasons: { ruleId: string; text: string }[];
 }
@@ -56,15 +62,26 @@ export interface Evaluation {
   checks: Check[];
 }
 
-export const BUCKETS: { id: BucketId; label: string; minDay: number; maxDay: number | null; slots: number }[] = [
-  { id: 'this-week', label: 'This week (≤7d)', minDay: -Infinity, maxDay: 7, slots: 2 },
-  { id: 'week-2', label: 'Week 2 (8–14d)', minDay: 8, maxDay: 14, slots: 2 },
-  { id: 'week-3', label: 'Week 3 (15–21d)', minDay: 15, maxDay: 21, slots: 2 },
-  { id: 'weeks-4-5', label: 'Weeks 4–5 (22–35d)', minDay: 22, maxDay: 35, slots: 2 },
-  { id: 'later', label: 'Later (36d+)', minDay: 36, maxDay: null, slots: 0 },
+export const BUCKETS: { id: BucketId; label: string; range: string }[] = [
+  { id: 'this-week', label: 'Renews this week', range: '≤ 7d' },
+  { id: 'week-2', label: 'Next week', range: '8–14d' },
+  { id: 'week-3', label: 'In 2 weeks', range: '15–21d' },
+  { id: 'weeks-4-5', label: 'In 3–5 weeks', range: '22–35d' },
+  { id: 'later', label: 'Later', range: '36d+' },
 ];
 
-export const SLOTS_PER_COLUMN = 2;
+/** Planning weeks counted from the sample day. A visit's week is the week it takes place. */
+export const WEEKS = ['This week', 'Next week', 'In 2 weeks', 'In 3 weeks'];
+/** Customer Success can personally visit at most this many accounts per week. */
+export const CS_CAP = 2;
+
+/** Planning week (0..3) for a day offset from the sample day. Anything past day 21 is "In 3 weeks". */
+export function planWeekForDays(days: number): number {
+  if (days <= 7) return 0;
+  if (days <= 14) return 1;
+  if (days <= 21) return 2;
+  return 3;
+}
 
 export const INTERVENTIONS: Record<ProblemType, string> = {
   adoption: 'Enablement/training session',
@@ -107,10 +124,6 @@ export function bucketForDays(days: number): BucketId {
   return 'later';
 }
 
-export function slotsFor(bucket: BucketId): number {
-  return BUCKETS.find((b) => b.id === bucket)!.slots;
-}
-
 export function bucketLabel(bucket: BucketId): string {
   return BUCKETS.find((b) => b.id === bucket)!.label;
 }
@@ -129,7 +142,11 @@ export function evaluate(signals: Signals): Evaluation {
       text: `R-TECH: open ${i.severity} issue "${i.title}" -> ${i.severity === 'critical' ? 'hard' : 'easy'}.`,
     }));
     const hard = open.some((i) => i.severity === 'critical');
-    problems.push({ type: 'technical', difficulty: hard ? 'hard' : 'easy', reasons });
+    problems.push({
+      type: 'technical', difficulty: hard ? 'hard' : 'easy', reasons,
+      action: hard ? 'Critical issue open: agree a fix date with the sponsor' : 'Open issue: owner follows it up with support',
+      actor: hard ? 'cs' : 'owner',
+    });
     reasons.forEach((r) => checks.push({ ruleId: r.ruleId, problemType: 'technical', outcome: 'problem', text: r.text }));
   }
 
@@ -155,7 +172,11 @@ export function evaluate(signals: Signals): Evaluation {
       });
     }
     if (reasons.length > 0) {
-      problems.push({ type: 'adoption', difficulty: 'easy', reasons });
+      const drop = reasons.find((r) => r.ruleId === 'R-ADOPT-DROP');
+      problems.push({
+        type: 'adoption', difficulty: 'easy', reasons, actor: 'owner',
+        action: drop ? `Adoption fell ${signals.adoptionPrevious}% → ${cur}%: re-train users` : `Adoption ${cur}%: run a training session`,
+      });
       reasons.forEach((r) => checks.push({ ruleId: r.ruleId, problemType: 'adoption', outcome: 'problem', text: r.text }));
     } else {
       checks.push({
@@ -170,7 +191,7 @@ export function evaluate(signals: Signals): Evaluation {
   // R-COMM: budget/approval pending -> hard.
   if (signals.budgetApprovalPending) {
     const r = { ruleId: 'R-COMM', text: 'R-COMM: sponsor reports budget approval is pending -> hard.' };
-    problems.push({ type: 'commercial', difficulty: 'hard', reasons: [r] });
+    problems.push({ type: 'commercial', difficulty: 'hard', reasons: [r], actor: 'cs', action: "Budget not approved: get the sponsor's commitment" });
     checks.push({ ...r, problemType: 'commercial', outcome: 'problem' });
   } else {
     checks.push({ ruleId: 'R-COMM', problemType: 'commercial', outcome: 'ok', text: 'R-COMM: no pending budget approval reported.' });
@@ -179,7 +200,7 @@ export function evaluate(signals: Signals): Evaluation {
   // R-SPONSOR: sponsor unreachable -> hard.
   if (signals.sponsorStatus === 'unreachable') {
     const r = { ruleId: 'R-SPONSOR', text: 'R-SPONSOR: sponsor is unreachable -> hard.' };
-    problems.push({ type: 'sponsor', difficulty: 'hard', reasons: [r] });
+    problems.push({ type: 'sponsor', difficulty: 'hard', reasons: [r], actor: 'cs', action: 'Sponsor unreachable: find a new decision-maker' });
     checks.push({ ...r, problemType: 'sponsor', outcome: 'problem' });
   } else if (signals.sponsorStatus === 'unknown') {
     checks.push({ ruleId: 'R-SPONSOR', problemType: 'sponsor', outcome: 'unknown', text: 'R-SPONSOR: not evaluated, sponsor sentiment is unknown.' });
@@ -197,7 +218,10 @@ export function evaluate(signals: Signals): Evaluation {
     missing.push({ ruleId: 'R-MISSING-SENTIMENT', text: 'R-MISSING-SENTIMENT: sponsor sentiment is unknown.' });
   }
   if (missing.length > 0) {
-    problems.push({ type: 'missing-data', difficulty: 'needs-info', reasons: missing });
+    const parts: string[] = [];
+    if (cur === null) parts.push(`Usage unknown${signals.adoptionUnknownReason ? ` (${signals.adoptionUnknownReason})` : ''}, not 0%`);
+    if (signals.sponsorStatus === 'unknown') parts.push('Sponsor sentiment unknown');
+    problems.push({ type: 'missing-data', difficulty: 'needs-info', reasons: missing, actor: 'owner-data', action: parts.join('. ') });
     missing.forEach((r) => checks.push({ ruleId: r.ruleId, problemType: 'missing-data', outcome: 'problem', text: r.text }));
   } else {
     checks.push({ ruleId: 'R-MISSING', problemType: 'missing-data', outcome: 'ok', text: 'R-MISSING: adoption and sponsor sentiment are both known.' });

@@ -1,30 +1,24 @@
-import { IsBoolean, IsIn, IsNumber, IsOptional, IsString, Max, MaxLength, Min, IsArray } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, IsArray } from 'class-validator';
 import { INTERVENTIONS } from './rules';
 import { OWNERS } from './seed';
 
-const PROBLEMS = ['technical', 'adoption', 'commercial', 'sponsor', 'missing-data'];
-
-export class CreatePlanDto {
-  @IsIn(PROBLEMS, { message: 'Choose the problem this plan addresses.' })
-  problemType: string;
-
+export class SavePlanDto {
   @IsIn(Object.values(INTERVENTIONS), { message: 'Choose an intervention.' })
   intervention: string;
-
-  @IsIn(['in-person', 'owner'], { message: 'Choose a delivery mode: in-person slot or owner follow-through.' })
-  deliveryMode: string;
 
   @IsIn(OWNERS, { message: 'Choose an owner from the list.' })
   owner: string;
 
-  @IsString({ message: 'Follow-up date is required (YYYY-MM-DD).' })
+  @IsString({ message: 'Follow-up date is required.' })
   followUpDate: string;
 
-  @IsIn(['planned', 'in-progress'], { message: 'Status must be planned or in-progress.' })
-  status: string;
+  @IsOptional()
+  @IsString()
+  @MaxLength(300, { message: 'Keep the commitment under 300 characters.' })
+  commitment?: string;
 }
 
-export class CreateInfoRequestDto {
+export class InfoRequestDto {
   @IsString({ message: 'Describe what information is missing.' })
   @MaxLength(500, { message: 'Keep it under 500 characters.' })
   missing: string;
@@ -32,22 +26,61 @@ export class CreateInfoRequestDto {
   @IsIn(OWNERS, { message: 'Choose the account owner who will obtain the data.' })
   owner: string;
 
-  @IsString({ message: 'Due date is required (YYYY-MM-DD).' })
-  followUpDate: string;
+  @IsString({ message: 'Due date is required.' })
+  due: string;
 }
 
-export class UpdatePlanDto {
-  @IsOptional()
-  @IsIn(['planned', 'in-progress', 'done', 'cancelled'], { message: 'Unknown status.' })
-  status?: string;
+export class MoveItemDto {
+  @IsInt({ message: 'week must be a whole number from 0 to 3.' })
+  @Min(0, { message: 'week must be from 0 to 3.' })
+  @Max(3, { message: 'week must be from 0 to 3.' })
+  week: number;
+}
+
+export class CreateTaskDto {
+  @IsString({ message: 'Task title is required.' })
+  @MaxLength(200, { message: 'Keep the title under 200 characters.' })
+  title: string;
+
+  @IsIn(['cs', 'owner'], { message: 'Choose who the task is assigned to.' })
+  assignee: string;
+
+  @IsString({ message: 'Due date is required.' })
+  due: string;
+}
+
+export class ToggleTaskDto {
+  @IsBoolean({ message: 'done must be true or false.' })
+  done: boolean;
+}
+
+export class MeetingDto {
+  @IsString({ message: 'Meeting date is required.' })
+  date: string;
 
   @IsOptional()
   @IsString()
-  @MaxLength(1000, { message: 'Keep the outcome note under 1000 characters.' })
-  outcomeNote?: string;
+  @MaxLength(200)
+  attendees?: string;
 
-  @IsIn(['manager', 'owner'], { message: 'actor must be manager or owner.' })
-  actor: string;
+  @IsString({ message: 'Describe what was discussed.' })
+  @MaxLength(2000, { message: 'Keep the notes under 2000 characters.' })
+  notes: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  agreements?: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  createTasks?: boolean;
+}
+
+export class CommentDto {
+  @IsString({ message: 'Write a comment first.' })
+  @MaxLength(1000, { message: 'Keep the comment under 1000 characters.' })
+  text: string;
 }
 
 export class HypothesisDto {
