@@ -10,6 +10,8 @@ services:
     healthCheckPath: /health
     autoDeploy: true
     envVars:
+      - key: NODE_VERSION
+        value: 22
       - key: NODE_ENV
         value: production
       - key: MONGODB_URI
@@ -26,5 +28,7 @@ services:
     startCommand: npm start
     autoDeploy: true
     envVars:
+      - key: NODE_VERSION
+        value: 22
       - key: NEXT_PUBLIC_API_URL
         sync: false # public URL of the API service. Needed at BUILD time: redeploy the frontend after changing it.
