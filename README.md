@@ -66,7 +66,7 @@ Statuses: `suggested` -> `approved`; owner companion `joining` -> `accepted` or 
 - **Owner only:** CS moves a suggested visit to the owner lane and frees the slot.
 - **Needs Customer Success:** the owner escalates an item into a CS suggestion (`409` if that week already has 2 visits).
 - **Move:** to another week of the same lane, never after the account's renewal week, respecting the CS cap. Moving a visit moves its companion. Cards move by drag and drop or by focusing them and pressing the left/right arrow keys.
-- A suggestion disappears when its account becomes healthy; an approved one stays. Reopening an issue brings a suggestion back.
+- A suggestion disappears when it no longer applies (account healthy, or its problem changed: an easy-state task is dropped when the account turns hard); an approved one stays. A finished (`done`) visit, or a visit handed to the owner, counts as an existing visit, so no second suggestion appears. Missing data always gets its owner "Get usage data" task, even on a hard account. Reopening an issue brings a suggestion back.
 
 ## Rules and assumptions
 
@@ -109,23 +109,34 @@ cd frontend && npm install && npm run dev           # http://localhost:3000
 - `backend/.env.example` and `frontend/.env.example` list every variable. Copy to `.env` / `.env.local` to change them.
 - With `MONGODB_URI` empty and `NODE_ENV` not `production`, the API starts an in-memory MongoDB (`mongodb-memory-server`, a dev dependency; the first run downloads a MongoDB binary). Data is lost when it stops. **Production requires a real `MONGODB_URI`** and the API refuses to start without it.
 - The seed loads automatically when the database is empty. "Reset demo data" in the header (both roles, with a confirm dialog) restores the whole initial state: accounts and signals, suggestions (nothing approved), plans, hypotheses, tasks, meetings, comments and activity.
-- `NEXT_PUBLIC_API_URL` is read at **build** time.
+- `NEXT_PUBLIC_API_URL` is read at **build** time. `next dev` defaults to `http://localhost:4000`; a production build fails if it is unset.
 
 Tests (run one suite at a time):
 
 ```bash
 cd backend  && npm test              # unit tests for the pure rules
 cd backend  && npm run test:e2e      # API tests against an in-memory MongoDB
-cd frontend && npm run lint && npm run build
-cd backend  && npm run build && cd ../frontend && npm run build   # then:
-cd e2e      && npm install && npx playwright test                 # real browser, both servers (see note)
+cd frontend && npm run lint
+cd backend  && npm run build
+cd frontend && NEXT_PUBLIC_API_URL=http://localhost:4000 npm run build   # required: production builds fail without it
+cd e2e      && npm install && npx playwright test                       # real browser, both servers (see note)
 ```
 
 Browser tests start the built API on :4000 and the built frontend on :3100. If Playwright's own Chromium is not installed, set `CHROMIUM_PATH` to a local Chrome/Chromium executable.
 
 ## Deploy (Render)
 
-`render.yaml` declares two free web services, each with its own `rootDir` (`backend`, `frontend`). Secrets and cross-service URLs are `sync: false`: set `MONGODB_URI` (Atlas) and `FRONTEND_ORIGIN` on the API, and `NEXT_PUBLIC_API_URL` on the frontend (redeploy the frontend after changing it).
+`render.yaml` declares two free web services, each with its own `rootDir` (`backend`, `frontend`) and `NODE_VERSION=22`. Secrets and cross-service URLs are `sync: false`, so order matters because each service needs the other's public URL:
+
+1. **API first.** Set `MONGODB_URI` to a MongoDB Atlas connection string **that includes the database name** (for example `mongodb+srv://user:pass@cluster.example.mongodb.net/renewal-workbench`). Leave `FRONTEND_ORIGIN` empty for now; note the API's public URL once it is live.
+2. **Frontend second.** Set `NEXT_PUBLIC_API_URL` to the API's public URL (no trailing slash). It is inlined at build time and a production build **fails** without it, so changing it requires a redeploy of the frontend.
+3. **Back to the API.** Set `FRONTEND_ORIGIN` to the frontend's public URL (comma-separate several origins; trailing slashes are ignored) and redeploy the API. In production the API refuses to start without `FRONTEND_ORIGIN` or `MONGODB_URI`.
+
+Atlas: under Network Access, allow the hosting provider's outbound addresses. On a free tier those addresses change, so a prototype usually allows `0.0.0.0/0` and relies on a strong database password; do not do that for real data.
+
+### Shared demo state
+
+The deployed demo uses **one shared database**. Every reviewer sees and edits the same data, and **Reset demo data restores the seed for everyone**. Reset runs inside the API's write lock and reads wait for it, so nobody sees an empty or half-built portfolio while it runs, but changes made by someone else at that moment are lost.
 
 ## Key engineering choices
 
@@ -140,10 +151,10 @@ TODO (JL): write this section in your own words.
 
 ## What was tested
 
-- 43 unit tests on the rules: week boundaries (7/8, 14/15, 21/22, 35/36), adoption null vs 0, adoption 49/50, drop 29/30, multiple problems, overall status, planning weeks, action text, and the expected status of all seven seeded accounts.
-- 33 API end-to-end tests (supertest + in-memory MongoDB): seed and suggestions, Grove as owner-only, role 403s, approve with companion creation, accept and decline, owner-only, CS cap 409, move after renewal rejected, needs-CS escalation and its cap, task toggle by the wrong role, plan validation and mismatch warning, "More information needed", meetings creating tasks, comments, status-change notices, unknown adoption, reset, and a test that mutates many things and checks that reset returns the exact seed state.
-- 5 browser tests (Playwright): board and unknown adoption, open Cove, save a plan, reload and see it persist, resolve the issue and see the notice, approve and accept a visit, keyboard move and the cap message, filter empty state, reset with its confirm dialog, meeting to tasks and the assignee-only checkbox.
-- Frontend `npm run build` and `npm run lint` are clean.
+- 43 unit test cases (one suite file) on the rules: week boundaries (7/8, 14/15, 21/22, 35/36), adoption null vs 0, adoption 49/50, drop 29/30, multiple problems, overall status, planning weeks, action text, and the expected status of all seven seeded accounts.
+- 40 API end-to-end test cases (supertest + in-memory MongoDB): seed and suggestions, Grove as owner-only, role 403s, approve with companion creation, accept and decline, owner-only, CS cap 409, move after renewal rejected, needs-CS escalation and its cap, task toggle by the wrong role, plan validation and mismatch warning, "More information needed", meetings creating tasks, comments, status-change notices, unknown adoption, reset, a test that mutates many things and checks that reset returns the exact seed state, suggestion hygiene (missing data on a hard account, easy to hard and back, a handed-over visit, a done visit), reads during a concurrent reset, free-text bounds and the production CORS check.
+- 5 browser test cases (Playwright): board and unknown adoption, open Cove, save a plan, reload and see it persist, resolve the issue and see the notice, approve and accept a visit, keyboard move and the cap message, filter empty state, reset with its confirm dialog, meeting to tasks and the assignee-only checkbox.
+- Frontend `npm run lint` and `npm run build` are clean, and both services install from their lock files with `npm ci` on Node 22.
 
 ## What remains untested
 
