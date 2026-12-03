@@ -307,5 +307,29 @@ describe('Renewal workbench API (e2e)', () => {
       expect(cove.tasks).toHaveLength(0);
       expect(cove.meetings).toHaveLength(1); // seeded quarterly review
     });
+
+    it('reset restores EVERYTHING: after many mutations the state equals a fresh seed', async () => {
+      // random ids and timestamps differ between seeds; everything else must be identical
+      const strip = (v: any): any => Array.isArray(v) ? v.map(strip)
+        : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([k]) => !['id', 'at', 'createdAt', 'savedAt', 'parentId', 'doneAt'].includes(k) || (k === 'id' && typeof v.name === 'string' && 'acvUsd' in v)).map(([k, x]) => [k, strip(x)]))
+        : v;
+      const fresh = strip(await portfolio());
+
+      await post(`/items/${(await item('cove')).id}/approve`, 'cs');
+      await post(`/items/${(await item('grove')).id}/approve`, 'owner');
+      await patch(`/items/${(await item('ember')).id}/move`, 'cs', { week: 0 }).catch(() => undefined);
+      await post('/accounts/cove/plan', 'cs', plan());
+      await patch('/accounts/cove/hypothesis', 'cs', { text: 'changed' });
+      await post('/accounts/cove/tasks', 'owner', { title: 'T', assignee: 'owner', due: '2026-12-20' });
+      await post('/accounts/cove/meetings', 'cs', { date: '2026-12-10', notes: 'n', agreements: ['a'], createTasks: true });
+      await post('/accounts/cove/comments', 'cs', { text: 'hello' });
+      await post('/accounts/drift/info-request', 'cs', { missing: 'usage numbers', owner: 'Maya Chen', due: '2026-12-10' });
+      await patch('/accounts/cove/signals', 'cs', { resolveIssueIds: ['cove-issue-1'] });
+      await patch('/accounts/drift/signals', 'cs', { adoptionCurrent: 60, sponsorStatus: 'positive' });
+      expect(strip(await portfolio())).not.toEqual(fresh);
+
+      await post('/reset', 'cs').expect(200);
+      expect(strip(await portfolio())).toEqual(fresh);
+    });
   });
 });
