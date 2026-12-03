@@ -2,7 +2,8 @@
 
 A prototype for customer-success managers who own a portfolio of renewals and can only step in personally on a few accounts each week. All data is fictional.
 
-- Live app (UI and API on one URL): _TODO: add URL after deploy_
+- Live app (UI and API on one URL): https://renewal-workbench.onrender.com
+- Repository: https://github.com/SYLLPA/renewal-workbench
 
 ## Who it is for
 
@@ -191,19 +192,52 @@ How: a write loads accounts and plan items in one parallel read, changes them in
 
 ## How AI was used
 
-TODO (JL): write this section in your own words.
+I used Claude Code (Anthropic) as the main tool: one coordinating agent, implementation agents that wrote the code, and an independent reviewer agent that never saw the others' reasoning. AI wrote most of the code, the tests and the deploy scripts. **The product decisions, the bug hunting by hand and the screen language were mine.**
+
+**What I decided**
+- The app shows, it never decides. Everything starts as a suggestion and turns green only when a person approves it.
+- Time is the primary axis: a weekly agenda with a hard cap of 2 in-person Customer Success visits per week.
+- The second axis is how hard the problem is. Hard problems (budget, unreachable sponsor, critical issue) get an in-person visit, where a commitment can be negotiated, even one that lands after renewal. Easy ones go to the account owner with Customer Success following up. Missing data is the owner's task.
+- Two roles, each approving its own lane. An approved visit stays amber until the owner accepts it.
+- Evidence, hypothesis and plan are kept apart, visually too.
+- One server for UI and API (the AI had first deployed two), and the database in the same region as the server.
+
+**Bugs I found by using it** (none of them had been caught by the automated tests)
+- After a demo reset, moving a card a second time failed with "Plan item not found". It now refreshes quietly and says so in plain words.
+- Approve, accept and decline took almost 2 seconds. The cause was the database sitting in São Paulo while the server ran in Oregon. After moving it, approve dropped from 1.8 s to 0.28 s, and then the AI cut database calls per click from 8–11 to 3–4.
+- An approved visit showed as green before the owner had accepted it. Now it stays amber until the owner accepts.
+- The owner had no way to approve their own lane, and a visit handed down to the owner could not be escalated back to Customer Success.
+- In the owner's view, the useful content sat at the bottom of the account panel.
+- The account panel had no way to save a comment, create a task, cancel it, or mark it done.
+
+**Screen text and visual hierarchy**
+- "What isn't understood doesn't work": I removed a "1 of 2" counter and labels that did not say anything.
+- An "In person" card did not say why, or who was going. Every card now shows the problem, the action and who owns it.
+- The account record became a CRM-style panel with tabs: overview, tasks, meetings and activity.
+- The overview read as loose text with no hierarchy. I reordered it: the problem and its action first, then evidence, hypothesis and plan. Red means a problem, green means fine and amber means pending, always with text and never colour alone.
+- When I asked "what is a hypothesis?", we renamed it "Likely cause · hypothesis". If the author has to ask, so will the user.
+- I rejected the first design as overloaded. We went through 6 mockups before any code.
+
+**How I checked it**
+- I used every version myself on the deployed app.
+- The business rules live in a pure module that I reviewed by hand against the brief. 43 unit tests cover them, with the edge cases: unknown adoption vs 0, 49/50%, a 29/30-point drop.
+- 56 API tests, including a per-endpoint budget on database round trips, and 10 browser tests, also run against the deployed app.
+- Before every push an independent reviewer agent read the diff. It found 4 race conditions when two clicks overlap, fixed before release.
+- Running the browser tests against the live app caught a bug that did not show up locally: the "board refreshed" message appeared before the board had actually refreshed. Fixed.
+
+**What I did not delegate:** what counts as "hard", how many visits fit in a week, what each role may do, what the screen says, and when something is done.
 
 ## What was tested
 
 - 43 unit test cases (one suite file) on the rules: week boundaries (7/8, 14/15, 21/22, 35/36), adoption null vs 0, adoption 49/50, drop 29/30, multiple problems, overall status, planning weeks, action text, and the expected status of all seven seeded accounts.
 - 46 API end-to-end test cases (supertest + in-memory MongoDB; every route under `/api`): seed and suggestions, Grove as owner-only, role 403s, approve with companion creation, accept and decline, owner-only, CS cap 409, move after renewal rejected, needs-CS escalation and its cap, task toggle by the wrong role, plan validation and mismatch warning, "More information needed", meetings creating tasks, comments, status-change notices, unknown adoption, reset, a test that mutates many things and checks that reset returns the exact seed state, suggestion hygiene (missing data on a hard account, easy to hard and back, a handed-over visit, a done visit), reads during a concurrent reset, ids that never change when a card moves, every write answering with exactly the portfolio the next read returns (reset included), a stale item id giving a 404/409 with a stable code, free-text bounds, the CORS configuration, and static serving (`/` returns the frontend, `/api/*` stays JSON including 404s).
 - 10 Mongo round-trip test cases (one per endpoint, with a budget each; see Performance).
-- 9 browser test cases (Playwright): amber "awaiting owner" then green "joins visit", reset then two keyboard moves with no error, a plan changed by someone else (friendly message, board refreshed), the owner modal opening on Tasks with the weekly-plan items, board and unknown adoption, open Cove, save a plan, reload and see it persist, resolve the issue and see the notice, approve and accept a visit, keyboard move and the cap message, filter empty state, reset with its confirm dialog, meeting to tasks and the assignee-only checkbox.
+- 10 browser test cases (Playwright), run both locally and against the deployed app: the overview hierarchy (rules collapsed, "2 of 5 rules failed", adoption drop shown), amber "awaiting owner" then green "joins visit", reset then two keyboard moves with no error, a plan changed by someone else (friendly message, board refreshed), the owner modal opening on Tasks with the weekly-plan items, board and unknown adoption, open Cove, save a plan, reload and see it persist, resolve the issue and see the notice, approve and accept a visit, keyboard move and the cap message, filter empty state, reset with its confirm dialog, meeting to tasks and the assignee-only checkbox.
 - Frontend `npm run lint` and the static export build are clean, and both packages install from their lock files with `npm ci` on Node 22.
 
 ## What remains untested
 
-- Behaviour against a real MongoDB Atlas cluster (tests use an in-memory server) and the Render deployment.
+- The automated API tests use an in-memory MongoDB; the real Atlas cluster and the Render deployment are covered only by the browser tests run against the live app and by manual use.
 - Screen readers (the markup follows the patterns, but nobody drove it with one), and browsers other than Chromium.
 - Concurrent writers from several instances.
 - Drag and drop in the browser is implemented but only the keyboard path is covered by the automated tests.
