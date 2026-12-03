@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 
-const API = 'http://localhost:4000/api';
+// Override with E2E_API to run against a deployed instance.
+const API = process.env.E2E_API ?? 'http://localhost:4000/api';
 
 test.beforeEach(async ({ page, request }) => {
   await request.post(`${API}/reset`, { headers: { 'X-Demo-Role': 'cs' } });
