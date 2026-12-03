@@ -24,12 +24,12 @@ Why the two-lane weekly plan exists: in-person visits are where commitments are 
 
 ## The important trade-off
 
-Routing is rule-based and deliberately simple. It will miss nuance a human sees, so every status shows the exact rule and signal value that produced it, and the manager's own interpretation lives in a separate field labelled **Hypothesis, not confirmed**. Three things are kept apart on purpose:
+Routing is rule-based and deliberately simple. It will miss nuance a human sees, so every status shows the exact rule and signal value that produced it, and the manager's own interpretation lives in a separate box labelled **Likely cause · hypothesis**, tagged "Not confirmed". Three things are kept apart on purpose:
 
 | Part | What it is |
 |---|---|
 | **Signals** (Evidence) | Observed data. Unknown values are shown as Unknown with the reason, never as 0. |
-| **Hypothesis** | The manager's interpretation. Never shown as a fact. |
+| **Likely cause · hypothesis** | The manager's interpretation of why it is happening. Never shown as a fact. |
 | **Plan** | What was agreed to do: intervention, owner, follow-up date, optional commitment. |
 
 ## Proposed success metric
@@ -83,6 +83,7 @@ Everything below is intentional. If behaviour differs from this table, it is a b
 | `sponsor` | Sponsor unreachable -> hard. |
 | `missing-data` | Adoption or sponsor sentiment unknown -> "needs info". **Unknown adoption is never treated as 0**: not rendered, stored, sorted or scored as zero. Setting it unknown requires a reason. |
 | Several problems | All are shown (Ember: budget + adoption). Overall status: hard if any hard; else needs-info if any missing data; else easy if any easy; else healthy. |
+| Conflicting signals | Never averaged or hidden. Cove has strong adoption (80%) and a positive sponsor **and** a critical issue: it is Hard, and the good signals stay visible as green tiles next to the red one. Ember's sponsor is reachable but budget is pending: both shown. A valuable account (Atlas) is not treated as at risk, and an unhappy signal does not get the same intervention as an adoption problem: each problem type maps to its own intervention and owner. |
 | Who acts | Hard -> Customer Success. Easy -> account owner. Missing data -> a task for the account owner to get it; no slot, no invented intervention. |
 | Suggestions | Hard -> CS suggestion in the renewal week (or the latest earlier week with a free slot). Easy-only -> owner suggestion in the renewal week (capped at In 3 weeks). Missing data -> owner "Get usage data" this week. Healthy -> nothing. |
 | Slot week | A CS slot belongs to the week the visit happens. |
@@ -146,7 +147,7 @@ Browser tests start the built server on :4000. If Playwright's own Chromium is n
 
 ## Deploy (Render)
 
-`render.yaml` declares **one** web service on the `starter` plan (a starter instance does not sleep, so there is no cold start). Settings, if you create it by hand:
+`render.yaml` declares **one** web service on the `starter` plan (a starter instance does not sleep, so there is no cold start). The live demo may run on the free plan, where the first request after idle takes up to ~50 seconds. Settings, if you create it by hand:
 
 | Setting | Value |
 |---|---|
@@ -273,6 +274,8 @@ Feel free to change anything: **Reset demo data** in the header restores the ini
 - [ ] Header shows "Data as of Dec 3, 2026"; seed statuses: Atlas and Field healthy, Beacon, Cove and Ember hard, Drift needs info, Grove easy.
 - [ ] Ember's card shows both problems (budget and adoption).
 - [ ] Drift never shows 0% adoption anywhere.
+- [ ] Cove's overview shows the red critical-issue tile next to green adoption and sponsor tiles (conflicting signals stay visible).
+- [ ] Ember's overview: "Why Hard" strip first, rules collapsed ("2 of 5 rules failed"), adoption "↓ 5 pts", hypothesis tagged "Not confirmed".
 - [ ] Nothing is approved on first load.
 - [ ] Approving a CS visit creates an amber "awaiting owner" card in the owner lane; Accept turns it green ("joins visit"); Decline strikes it through.
 - [ ] A third CS visit in one week is refused; moving after the renewal week is refused.
