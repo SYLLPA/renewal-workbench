@@ -1,21 +1,31 @@
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { AppModule } from '../src/app.module';
-import { configureApp } from '../src/setup';
+import { configureApp, serveFrontend } from '../src/setup';
 
 // Sample day 2026-12-03. Renewals: Ember 12-10 (7d), Beacon 12-17 (14d), Cove 12-24 (21d), Grove 12-29 (26d), Drift 01-02 (30d).
 describe('Renewal workbench API (e2e)', () => {
   let app: INestApplication;
-  let http: ReturnType<typeof request>;
+  // Every API route lives under /api: this wrapper adds the prefix so the tests read like the routes.
+  let http: { get: (u: string) => request.Test; post: (u: string) => request.Test; patch: (u: string) => request.Test };
+  let raw: ReturnType<typeof request>;
 
   beforeAll(async () => {
     delete process.env.MONGODB_URI;
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'rw-static-'));
+    writeFileSync(path.join(dir, 'index.html'), '<!doctype html><title>Renewals</title><div id="app">static frontend</div>');
+    process.env.STATIC_DIR = dir;
     const mod = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = mod.createNestApplication();
     configureApp(app);
+    serveFrontend(app);
     await app.init();
-    http = request(app.getHttpServer());
+    raw = request(app.getHttpServer());
+    http = { get: (u) => raw.get(`/api${u}`), post: (u) => raw.post(`/api${u}`), patch: (u) => raw.patch(`/api${u}`) };
   });
   afterAll(async () => { await app.close(); });
   beforeEach(async () => { await http.post('/reset').set('X-Demo-Role', 'cs').expect(200); });
@@ -388,21 +398,39 @@ describe('Renewal workbench API (e2e)', () => {
       await post('/accounts/cove/comments', 'cs', { text: 'x'.repeat(200_000) }).expect(413);
     });
 
-    it('production requires FRONTEND_ORIGIN and normalises trailing slashes', () => {
+    it('CORS is optional in production, and origins are normalised when given', () => {
       const origins: unknown[] = [];
-      const fake: any = { useGlobalPipes() {}, enableCors: (o: any) => origins.push(o.origin), enableShutdownHooks() {}, useBodyParser() {} };
+      const prefixes: string[] = [];
+      const fake: any = { useGlobalPipes() {}, setGlobalPrefix: (p: string) => prefixes.push(p), enableCors: (o: any) => origins.push(o.origin), enableShutdownHooks() {}, useBodyParser() {} };
       const saved = { env: process.env.NODE_ENV, origin: process.env.FRONTEND_ORIGIN };
       try {
         process.env.NODE_ENV = 'production';
         delete process.env.FRONTEND_ORIGIN;
-        expect(() => configureApp(fake)).toThrow('FRONTEND_ORIGIN is required');
+        configureApp(fake); // same origin in production: no CORS, no throw
+        expect(origins).toHaveLength(0);
         process.env.FRONTEND_ORIGIN = 'https://a.example.com/, https://b.example.com';
         configureApp(fake);
         expect(origins[0]).toEqual(['https://a.example.com', 'https://b.example.com']);
+        process.env.NODE_ENV = 'development';
+        delete process.env.FRONTEND_ORIGIN;
+        configureApp(fake);
+        expect(origins[1]).toEqual(['http://localhost:3000']);
+        expect(prefixes).toEqual(['api', 'api', 'api']);
       } finally {
         process.env.NODE_ENV = saved.env;
         if (saved.origin === undefined) delete process.env.FRONTEND_ORIGIN; else process.env.FRONTEND_ORIGIN = saved.origin;
       }
+    });
+
+    it('serves the static frontend at / and keeps /api JSON, including JSON 404s', async () => {
+      const home = await raw.get('/').expect(200);
+      expect(home.headers['content-type']).toContain('text/html');
+      expect(home.text).toContain('static frontend');
+      expect((await raw.get('/api/health').expect(200)).body).toEqual({ ok: true });
+      const missing = await raw.get('/api/nope').expect(404);
+      expect(missing.headers['content-type']).toContain('application/json');
+      await raw.get('/api/accounts/nope').expect(404);
+      await raw.get('/health').expect(404); // the API lives under /api only
     });
   });
 });
