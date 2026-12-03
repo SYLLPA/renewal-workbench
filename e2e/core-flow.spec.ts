@@ -58,7 +58,11 @@ test('approve a visit, owner accepts it, cap and keyboard move work', async ({ p
   const cs = page.getByRole('group', { name: 'Customer Success, In 2 weeks' });
   await cs.getByRole('button', { name: 'Approve' }).click();
   await expect(status(page)).toContainText('Cove: Visit approved');
-  await expect(page.getByRole('group', { name: 'Account owner, In 2 weeks' })).toContainText('joins visit');
+  const invite = page.getByRole('group', { name: 'Account owner, In 2 weeks' }).locator('[data-item-id]');
+  await expect(invite).toContainText('awaiting owner'); // not confirmed yet: amber, never green
+  await expect(invite).toHaveClass(/\bjoin\b/);
+  await expect(invite).not.toHaveClass(/\bok\b/);
+  await expect(cs.locator('[data-item-id]')).toContainText('Owner: pending');
 
   // keyboard: Beacon (Next week) moves earlier into This week, which then holds Ember + Beacon
   const beacon = page.locator('[data-item-id]').filter({ hasText: 'Beacon' }).first();
@@ -77,6 +81,8 @@ test('approve a visit, owner accepts it, cap and keyboard move work', async ({ p
   await expect(page.getByText(/DEMO · You are viewing as the account owner/)).toBeVisible();
   await page.getByRole('button', { name: 'Accept' }).click();
   await expect(status(page)).toContainText('accepted to join the visit');
+  const accepted = page.locator('.item.ok');
+  await expect(accepted.filter({ hasText: 'joins visit' })).toHaveCount(1); // accepted: green
   // owner cannot approve a cs visit: no such button is offered
   await expect(page.getByRole('group', { name: 'Customer Success, This week' }).getByRole('button', { name: 'Approve' })).toHaveCount(0);
 });
@@ -88,19 +94,19 @@ test('filters have a real empty state and reset restores the seed', async ({ pag
   await expect(board(page, 'Atlas')).toBeVisible();
 
   await page.getByRole('group', { name: 'Customer Success, This week' }).getByRole('button', { name: 'Approve' }).click();
-  await expect(page.getByRole('group', { name: 'Account owner, This week' })).toContainText('joins visit');
+  await expect(page.getByRole('group', { name: 'Account owner, This week' })).toContainText('awaiting owner');
 
   await page.getByRole('button', { name: 'Reset demo data' }).click();
   const confirm = page.getByRole('alertdialog');
   await expect(confirm).toContainText('restores all accounts, suggestions, plans, tasks, meetings and comments');
   await confirm.getByRole('button', { name: 'Cancel' }).click();
   await expect(confirm).toHaveCount(0);
-  await expect(page.getByRole('group', { name: 'Account owner, This week' })).toContainText('joins visit');
+  await expect(page.getByRole('group', { name: 'Account owner, This week' })).toContainText('awaiting owner');
 
   await page.getByRole('button', { name: 'Reset demo data' }).click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Reset', exact: true }).click();
   await expect(status(page)).toContainText('Demo data restored.');
-  await expect(page.getByRole('group', { name: 'Account owner, This week' })).not.toContainText('joins visit');
+  await expect(page.getByRole('group', { name: 'Account owner, This week' })).not.toContainText('awaiting owner');
 });
 
 test('tasks: only the assignee can tick; meeting agreements become tasks', async ({ page }) => {
@@ -126,4 +132,66 @@ test('tasks: only the assignee can tick; meeting agreements become tasks', async
   await board(page, 'Cove').click();
   await page.getByRole('dialog').getByRole('tab', { name: /Tasks/ }).click();
   await expect(page.getByRole('dialog').getByRole('checkbox').first()).toBeDisabled();
+});
+
+test('reset, then move a card twice with the keyboard: no error, the id never changes', async ({ page }) => {
+  await page.getByRole('button', { name: 'Reset demo data' }).click();
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Reset', exact: true }).click();
+  await expect(status(page)).toContainText('Demo data restored.');
+
+  const beacon = page.locator('[data-item-id]').filter({ hasText: 'Beacon' }).first();
+  const id = await beacon.getAttribute('data-item-id');
+  await beacon.focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(status(page)).toContainText('Beacon: Moved from next week to this week');
+  await page.keyboard.press('ArrowRight'); // focus came back to the card by itself
+  await expect(status(page)).toContainText('Beacon: Moved from this week to next week');
+  await page.keyboard.press('ArrowLeft');
+  await expect(status(page)).toContainText('Beacon: Moved from next week to this week');
+  await expect(status(page)).not.toContainText('not found');
+  await expect(page.locator(`[data-item-id="${id}"]`)).toHaveCount(1);
+});
+
+test('a plan changed under the user: friendly message and a quiet refresh, then it works again', async ({ page, request }) => {
+  // Someone else resets the shared demo: every card in this tab now has an id that no longer exists.
+  await request.post(`${API}/reset`, { headers: { 'X-Demo-Role': 'owner' } });
+  const beacon = page.locator('[data-item-id]').filter({ hasText: 'Beacon' }).first();
+  await beacon.focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(status(page)).toContainText('The plan changed in the meantime. The board was refreshed.');
+  await expect(status(page)).not.toContainText('Plan item not found');
+  const fresh = page.locator('[data-item-id]').filter({ hasText: 'Beacon' }).first();
+  await fresh.focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(status(page)).toContainText('Beacon: Moved from next week to this week');
+});
+
+test('account owner: the modal opens on Tasks with the weekly-plan items, plan summary on top, same actions as the board', async ({ page }) => {
+  await page.getByRole('button', { name: 'Account owner', exact: true }).click();
+  await board(page, 'Grove').click();
+  const dlg = page.getByRole('dialog', { name: 'Grove' });
+  await expect(dlg.getByRole('tab', { name: /Tasks \(1\)/ })).toHaveAttribute('aria-selected', 'true');
+  const list = dlg.getByRole('list', { name: 'Weekly plan items' });
+  await expect(list).toContainText('Training session');
+  await expect(list).toContainText('suggested');
+  await list.getByRole('button', { name: 'Approve' }).click();
+  await expect(status(page)).toContainText('Grove: Task approved');
+  await expect(list).toContainText('approved');
+  await list.getByRole('button', { name: 'Mark done' }).click();
+  await expect(list).toContainText('done');
+  // Overview: the plan summary leads, and there is no empty form area
+  await dlg.getByRole('tab', { name: 'Overview' }).click();
+  const first = dlg.locator('.mb > .ms').first();
+  await expect(first).toHaveAttribute('data-testid', 'owner-plan');
+  await expect(first).toContainText('No plan saved yet');
+  await expect(dlg.getByRole('button', { name: 'Save plan' })).toHaveCount(0);
+});
+
+test('Customer Success keeps the Overview first and sees the owner answer as pending on the visit', async ({ page }) => {
+  await board(page, 'Cove').click();
+  const dlg = page.getByRole('dialog', { name: 'Cove' });
+  await expect(dlg.getByRole('tab', { name: 'Overview' })).toHaveAttribute('aria-selected', 'true');
+  await dlg.getByRole('tab', { name: /Tasks/ }).click();
+  await dlg.getByRole('list', { name: 'Weekly plan items' }).getByRole('button', { name: 'Approve' }).click();
+  await expect(dlg.getByRole('list', { name: 'Weekly plan items' })).toContainText('Owner: pending');
 });

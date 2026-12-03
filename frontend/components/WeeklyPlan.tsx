@@ -2,15 +2,7 @@
 
 import { useState } from 'react';
 import type { Lane, PlanItem, Portfolio, Role } from '@/lib/types';
-
-type Action = 'approve' | 'owner-only' | 'needs-cs' | 'accept' | 'decline' | 'done';
-
-const LABEL: Record<PlanItem['status'], string> = {
-  suggested: 'suggested', approved: 'approved', joining: 'joins visit', accepted: 'accepted', declined: 'declined', done: 'done',
-};
-const CLASS: Record<PlanItem['status'], string> = {
-  suggested: 'sug', approved: 'ok', joining: 'join', accepted: 'ok', declined: 'declined', done: 'ok',
-};
+import { Action, ITEM_CLASS as CLASS, ITEM_LABEL as LABEL, itemButtons, ownerAnswer } from '@/lib/plan';
 
 interface Props {
   portfolio: Portfolio;
@@ -30,20 +22,6 @@ export default function WeeklyPlan({ portfolio, role, onAction, onMove, onOpen, 
 
   const movable = (i: PlanItem) => role === 'cs' && !i.parentId && (i.status === 'suggested' || i.status === 'approved');
 
-  function buttons(i: PlanItem) {
-    const out: { a: Action; label: string }[] = [];
-    if (role === 'cs') {
-      if (i.lane === 'cs' && i.status === 'suggested') out.push({ a: 'approve', label: 'Approve' }, { a: 'owner-only', label: 'Owner only' });
-      if (i.lane === 'cs' && i.status === 'approved') out.push({ a: 'done', label: 'Mark done' });
-    } else {
-      if (i.lane === 'owner' && i.status === 'suggested' && !i.parentId) out.push({ a: 'approve', label: 'Approve' });
-      if (i.status === 'joining') out.push({ a: 'accept', label: 'Accept' }, { a: 'decline', label: 'Decline' });
-      if (i.lane === 'owner' && !i.parentId && (i.status === 'suggested' || i.status === 'approved')) out.push({ a: 'needs-cs', label: 'Needs Customer Success' });
-      if (i.lane === 'owner' && (i.status === 'approved' || i.status === 'accepted')) out.push({ a: 'done', label: 'Mark done' });
-    }
-    return out;
-  }
-
   function drop(e: React.DragEvent, lane: Lane, week: number) {
     e.preventDefault();
     setOver(null);
@@ -58,7 +36,8 @@ export default function WeeklyPlan({ portfolio, role, onAction, onMove, onOpen, 
 
   function card(i: PlanItem) {
     const can = movable(i);
-    const btns = buttons(i);
+    const btns = itemButtons(role, i);
+    const answer = ownerAnswer(portfolio.items, i);
     const who = i.lane === 'owner' ? `${i.owner} · ` : '';
     return (
       <div
@@ -95,6 +74,7 @@ export default function WeeklyPlan({ portfolio, role, onAction, onMove, onOpen, 
             ))}
           </div>
         ) : null}
+        {answer ? <div className={`owner-line ${answer.cls}`}>{answer.text}</div> : null}
       </div>
     );
   }

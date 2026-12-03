@@ -2,11 +2,14 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { api, errMessage, fmtDay, fmtDayLong, moneyFull } from '@/lib/api';
-import type { Account, ApiError, Portfolio, Role } from '@/lib/types';
+import type { Account, ApiError, PlanItem, Portfolio, Role } from '@/lib/types';
+import { Action, ITEM_CLASS, ITEM_LABEL, itemButtons, ownerAnswer } from '@/lib/plan';
 import { STATUS_TAG } from './Board';
 import { Field } from './Field';
 
 type Tab = 'overview' | 'tasks' | 'meetings' | 'activity';
+const WEEK_NAMES = ['This week', 'Next week', 'In 2 weeks', 'In 3 weeks'];
+const weekName = (w: number) => WEEK_NAMES[w] ?? `Week ${w}`;
 const SPONSOR: Record<string, string> = { positive: 'Positive', neutral: 'Neutral', unreachable: 'Unreachable', unknown: 'Unknown' };
 
 interface Props {
@@ -14,10 +17,12 @@ interface Props {
   portfolio: Portfolio;
   role: Role;
   onClose: () => void;
-  onChanged: (message: string) => Promise<void>;
+  /** Every write answers with the whole new portfolio; the app swaps it in, nothing is refetched. */
+  onChanged: (message: string, portfolio: Portfolio) => void;
+  onItemAction: (item: PlanItem, action: Action) => void;
 }
 
-/** Runs a write, turns an API error into field errors, reloads state on success. */
+/** Runs a write, turns an API error into field errors, hands the returned portfolio to the app on success. */
 function useSubmit(role: Role, onChanged: Props['onChanged']) {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [general, setGeneral] = useState('');
@@ -25,8 +30,8 @@ function useSubmit(role: Role, onChanged: Props['onChanged']) {
     setErrors({});
     setGeneral('');
     try {
-      const res = await api<T>(path, { method, role, body });
-      await onChanged(okMessage(res));
+      const res = await api<T & { portfolio: Portfolio }>(path, { method, role, body });
+      onChanged(okMessage(res), res.portfolio);
       return res;
     } catch (e) {
       const err = e as ApiError;
@@ -38,8 +43,9 @@ function useSubmit(role: Role, onChanged: Props['onChanged']) {
   return { errors, general, submit, clear: () => { setErrors({}); setGeneral(''); } };
 }
 
-export default function AccountModal({ account, portfolio, role, onClose, onChanged }: Props) {
-  const [tab, setTab] = useState<Tab>('overview');
+export default function AccountModal({ account, portfolio, role, onClose, onChanged, onItemAction }: Props) {
+  // The owner's work is the weekly-plan items and tasks: start there. Customer Success starts at the evidence.
+  const [tab, setTab] = useState<Tab>(role === 'owner' ? 'tasks' : 'overview');
   const dlg = useRef<HTMLDivElement>(null);
   const tag = STATUS_TAG[account.evaluation.status];
 
@@ -62,7 +68,9 @@ export default function AccountModal({ account, portfolio, role, onClose, onChan
     return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = ''; prev?.focus(); };
   }, [onClose]);
 
-  const tabs: [Tab, string][] = [['overview', 'Overview'], ['tasks', `Tasks (${account.tasks.filter((t) => !t.done).length})`], ['meetings', 'Meetings'], ['activity', 'Activity']];
+  const myItems = planItemsFor(portfolio, account, role);
+  const openCount = myItems.filter((i) => i.status !== 'done' && i.status !== 'declined').length + account.tasks.filter((t) => !t.done).length;
+  const tabs: [Tab, string][] = [['overview', 'Overview'], ['tasks', `Tasks (${openCount})`], ['meetings', 'Meetings'], ['activity', 'Activity']];
 
   return (
     <div className="ov" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -91,9 +99,9 @@ export default function AccountModal({ account, portfolio, role, onClose, onChan
             >{label}</button>
           ))}
         </div>
-        <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
+        <div className="mscroll" role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
           {tab === 'overview' && <Overview account={account} portfolio={portfolio} role={role} onChanged={onChanged} />}
-          {tab === 'tasks' && <Tasks account={account} role={role} onChanged={onChanged} sampleDay={portfolio.sampleDay} />}
+          {tab === 'tasks' && <Tasks account={account} role={role} onChanged={onChanged} sampleDay={portfolio.sampleDay} planItems={myItems} allItems={portfolio.items} onItemAction={onItemAction} />}
           {tab === 'meetings' && <Meetings account={account} role={role} onChanged={onChanged} />}
           {tab === 'activity' && <Activity account={account} role={role} onChanged={onChanged} />}
         </div>
@@ -104,7 +112,7 @@ export default function AccountModal({ account, portfolio, role, onClose, onChan
 
 // ---------------------------------------------------------------- Overview
 
-function Overview({ account, portfolio, role, onChanged }: Omit<Props, 'onClose'>) {
+function Overview({ account, portfolio, role, onChanged }: Omit<Props, 'onClose' | 'onItemAction'>) {
   const isCs = role === 'cs';
   const s = account.signals;
   const status = account.evaluation.status;
@@ -174,8 +182,83 @@ function Overview({ account, portfolio, role, onChanged }: Omit<Props, 'onClose'
     if (res) { setPlanOk(`Task created for ${account.accountOwner}. They can see it in the owner view.`); setInfoMode(false); }
   }
 
+  const planSection = (
+      <div className="ms wide">
+        <h3>Plan · what we agreed to do</h3>
+        <div className="note2" style={{ margin: '-4px 0 6px' }}>The action for this account before renewal: what, when to check back, and any commitment made to the customer.</div>
+        {account.plan ? (
+          <div className="notice" style={{ background: '#F7F6F3', color: '#2F3437' }}>
+            <b>Saved plan:</b>{' '}
+            {account.plan.kind === 'info-request'
+              ? `More information needed: “${account.plan.missing}”. Task for ${account.plan.owner}, due ${fmtDay(account.plan.followUpDate)}.`
+              : `${account.plan.intervention}. Owner ${account.plan.owner}, follow-up ${fmtDay(account.plan.followUpDate)}${account.plan.commitment ? `, commitment: ${account.plan.commitment}` : ''}.`}
+            {!account.plan.matchesProblem ? <div className="warn">This intervention does not match the identified problem.</div> : null}
+          </div>
+        ) : null}
+        {isCs && !infoMode ? (
+          <form onSubmit={savePlan} noValidate>
+            <Field id="pl-int" label="Intervention" error={planSub.errors.intervention}>
+              <select id="pl-int" value={intervention} onChange={(e) => setIntervention(e.target.value)} aria-invalid={!!planSub.errors.intervention}>
+                <option value="">Choose an intervention</option>
+                {recommendedAll.map((v) => <option key={v} value={v}>{v}{v === suggested?.recommendedIntervention ? ' (suggested)' : ''}</option>)}
+              </select>
+            </Field>
+            {intervention && !matches ? <div className="warn" role="status">Does not match identified problem. {suggested ? `Suggested: ${suggested.recommendedIntervention}.` : `${account.name} has no active problem.`} You can still save it.</div> : null}
+            <Field id="pl-owner" label="Owner" error={planSub.errors.owner}>
+              <select id="pl-owner" value={planOwner} onChange={(e) => setPlanOwner(e.target.value)} aria-invalid={!!planSub.errors.owner}>
+                {portfolio.owners.map((o) => <option key={o}>{o}</option>)}
+              </select>
+            </Field>
+            <Field id="pl-date" label="Follow-up date" error={planSub.errors.followUpDate}>
+              <input id="pl-date" type="date" min={minDay} max={account.renewalDate} value={followUp} onChange={(e) => setFollowUp(e.target.value)} aria-invalid={!!planSub.errors.followUpDate} aria-describedby="pl-date-hint" />
+            </Field>
+            <div className="note2" id="pl-date-hint">Must be between {fmtDay(minDay)} and the renewal date ({fmtDay(account.renewalDate)}).</div>
+            <Field id="pl-com" label="Commitment (optional)" error={planSub.errors.commitment}>
+              <input id="pl-com" type="text" value={commitment} onChange={(e) => setCommitment(e.target.value)} placeholder="e.g. fix ETA agreed; extras negotiated after renewal" />
+            </Field>
+            <button className="pbtn" type="submit">Save plan</button>
+            {hasMissing ? <button className="gbtn" type="button" style={{ marginTop: 10 }} onClick={() => { setInfoMode(true); planSub.clear(); setPlanOk(''); }}>More information needed instead</button> : null}
+            {planSub.general ? <div className="err" role="alert">{planSub.general}</div> : null}
+          </form>
+        ) : null}
+        {isCs && infoMode ? (
+          <form onSubmit={saveInfo} noValidate>
+            <div className="note2">Missing data is not an intervention. This creates a task for the account owner to obtain it; nothing else is invented.</div>
+            <Field id="in-missing" label="What is missing?" error={planSub.errors.missing}>
+              <input id="in-missing" type="text" value={missing} onChange={(e) => setMissing(e.target.value)} placeholder="e.g. Weekly active users for the last 4 weeks" aria-invalid={!!planSub.errors.missing} />
+            </Field>
+            <div className="kv"><span>Assigned to</span><span>{account.accountOwner} (account owner)</span></div>
+            {planSub.errors.owner ? <div className="err" role="alert">{planSub.errors.owner}</div> : null}
+            <Field id="in-due" label="Due date" error={planSub.errors.due}>
+              <input id="in-due" type="date" min={minDay} max={account.renewalDate} value={infoDue} onChange={(e) => setInfoDue(e.target.value)} aria-invalid={!!planSub.errors.due} />
+            </Field>
+            <button className="pbtn" type="submit">Create task for the owner</button>
+            <button className="gbtn" type="button" onClick={() => { setInfoMode(false); planSub.clear(); }}>Cancel</button>
+            {planSub.general ? <div className="err" role="alert">{planSub.general}</div> : null}
+          </form>
+        ) : null}
+        {warnings.map((w) => <div className="warn" role="status" key={w}>{w}</div>)}
+        {planOk ? <div className="okmsg" role="status">{planOk}</div> : null}
+      </div>
+  );
+
+  const ownerPlan = (
+    <div className="ms wide" data-testid="owner-plan">
+      <h3>Plan</h3>
+      {account.plan ? (
+        <div>
+          {account.plan.kind === 'info-request'
+            ? <>More information needed: “{account.plan.missing}”. Task for {account.plan.owner}, due {fmtDay(account.plan.followUpDate)}.</>
+            : <><b>{account.plan.intervention}</b> · Owner {account.plan.owner} · Follow-up {fmtDay(account.plan.followUpDate)}{account.plan.commitment ? <> · Commitment: {account.plan.commitment}</> : null}</>}
+          {!account.plan.matchesProblem ? <div className="warn">This intervention does not match the identified problem.</div> : null}
+        </div>
+      ) : <div className="note2">No plan saved yet. Customer Success saves it.</div>}
+    </div>
+  );
+
   return (
     <div className="mb">
+      {!isCs ? ownerPlan : null}
       <div className="ms l">
         <h3>Evidence · observed</h3>
         {notice ? <div className="notice" role="status">{notice}</div> : null}
@@ -245,71 +328,21 @@ function Overview({ account, portfolio, role, onChanged }: Omit<Props, 'onClose'
         {hyp.general && !hyp.errors.text ? <div className="err" role="alert">{hyp.general}</div> : null}
       </div>
 
-      <div className="ms wide">
-        <h3>Plan · what we agreed to do</h3>
-        <div className="note2" style={{ margin: '-4px 0 6px' }}>The action for this account before renewal: what, when to check back, and any commitment made to the customer.</div>
-        {account.plan ? (
-          <div className="notice" style={{ background: '#F7F6F3', color: '#2F3437' }}>
-            <b>Saved plan:</b>{' '}
-            {account.plan.kind === 'info-request'
-              ? `More information needed: “${account.plan.missing}”. Task for ${account.plan.owner}, due ${fmtDay(account.plan.followUpDate)}.`
-              : `${account.plan.intervention}. Owner ${account.plan.owner}, follow-up ${fmtDay(account.plan.followUpDate)}${account.plan.commitment ? `, commitment: ${account.plan.commitment}` : ''}.`}
-            {!account.plan.matchesProblem ? <div className="warn">This intervention does not match the identified problem.</div> : null}
-          </div>
-        ) : null}
-        {!isCs ? <div className="note2">Only Customer Success saves the plan. You can follow the plan and your tasks here.</div> : null}
-        {isCs && !infoMode ? (
-          <form onSubmit={savePlan} noValidate>
-            <Field id="pl-int" label="Intervention" error={planSub.errors.intervention}>
-              <select id="pl-int" value={intervention} onChange={(e) => setIntervention(e.target.value)} aria-invalid={!!planSub.errors.intervention}>
-                <option value="">Choose an intervention</option>
-                {recommendedAll.map((v) => <option key={v} value={v}>{v}{v === suggested?.recommendedIntervention ? ' (suggested)' : ''}</option>)}
-              </select>
-            </Field>
-            {intervention && !matches ? <div className="warn" role="status">Does not match identified problem. {suggested ? `Suggested: ${suggested.recommendedIntervention}.` : `${account.name} has no active problem.`} You can still save it.</div> : null}
-            <Field id="pl-owner" label="Owner" error={planSub.errors.owner}>
-              <select id="pl-owner" value={planOwner} onChange={(e) => setPlanOwner(e.target.value)} aria-invalid={!!planSub.errors.owner}>
-                {portfolio.owners.map((o) => <option key={o}>{o}</option>)}
-              </select>
-            </Field>
-            <Field id="pl-date" label="Follow-up date" error={planSub.errors.followUpDate}>
-              <input id="pl-date" type="date" min={minDay} max={account.renewalDate} value={followUp} onChange={(e) => setFollowUp(e.target.value)} aria-invalid={!!planSub.errors.followUpDate} aria-describedby="pl-date-hint" />
-            </Field>
-            <div className="note2" id="pl-date-hint">Must be between {fmtDay(minDay)} and the renewal date ({fmtDay(account.renewalDate)}).</div>
-            <Field id="pl-com" label="Commitment (optional)" error={planSub.errors.commitment}>
-              <input id="pl-com" type="text" value={commitment} onChange={(e) => setCommitment(e.target.value)} placeholder="e.g. fix ETA agreed; extras negotiated after renewal" />
-            </Field>
-            <button className="pbtn" type="submit">Save plan</button>
-            {hasMissing ? <button className="gbtn" type="button" style={{ marginTop: 10 }} onClick={() => { setInfoMode(true); planSub.clear(); setPlanOk(''); }}>More information needed instead</button> : null}
-            {planSub.general ? <div className="err" role="alert">{planSub.general}</div> : null}
-          </form>
-        ) : null}
-        {isCs && infoMode ? (
-          <form onSubmit={saveInfo} noValidate>
-            <div className="note2">Missing data is not an intervention. This creates a task for the account owner to obtain it; nothing else is invented.</div>
-            <Field id="in-missing" label="What is missing?" error={planSub.errors.missing}>
-              <input id="in-missing" type="text" value={missing} onChange={(e) => setMissing(e.target.value)} placeholder="e.g. Weekly active users for the last 4 weeks" aria-invalid={!!planSub.errors.missing} />
-            </Field>
-            <div className="kv"><span>Assigned to</span><span>{account.accountOwner} (account owner)</span></div>
-            {planSub.errors.owner ? <div className="err" role="alert">{planSub.errors.owner}</div> : null}
-            <Field id="in-due" label="Due date" error={planSub.errors.due}>
-              <input id="in-due" type="date" min={minDay} max={account.renewalDate} value={infoDue} onChange={(e) => setInfoDue(e.target.value)} aria-invalid={!!planSub.errors.due} />
-            </Field>
-            <button className="pbtn" type="submit">Create task for the owner</button>
-            <button className="gbtn" type="button" onClick={() => { setInfoMode(false); planSub.clear(); }}>Cancel</button>
-            {planSub.general ? <div className="err" role="alert">{planSub.general}</div> : null}
-          </form>
-        ) : null}
-        {warnings.map((w) => <div className="warn" role="status" key={w}>{w}</div>)}
-        {planOk ? <div className="okmsg" role="status">{planOk}</div> : null}
-      </div>
+      {isCs ? planSection : null}
     </div>
   );
 }
 
 // ---------------------------------------------------------------- Tasks
 
-function Tasks({ account, role, onChanged, sampleDay }: { account: Account; role: Role; onChanged: Props['onChanged']; sampleDay: string }) {
+/** The weekly-plan cards of this account that belong to the role's lane, in week order. */
+function planItemsFor(portfolio: Portfolio, account: Account, role: Role): PlanItem[] {
+  return portfolio.items.filter((i) => i.accountId === account.id && i.lane === role).sort((a, b) => a.week - b.week);
+}
+
+function Tasks({ account, role, onChanged, sampleDay, planItems, allItems, onItemAction }: {
+  account: Account; role: Role; onChanged: Props['onChanged']; sampleDay: string; planItems: PlanItem[]; allItems: PlanItem[]; onItemAction: Props['onItemAction'];
+}) {
   const [open, setOpen] = useState(false);
   const [title, setTitle] = useState('');
   const [assignee, setAssignee] = useState<Role>(role);
@@ -326,7 +359,36 @@ function Tasks({ account, role, onChanged, sampleDay }: { account: Account; role
 
   return (
     <div className="ms" style={{ border: 0 }}>
-      <h3>Tasks</h3>
+      <h3>Weekly plan · {role === 'cs' ? 'your visits' : 'your items'}</h3>
+      {planItems.length === 0 ? <div className="note2">Nothing in the weekly plan for this account yet.</div> : null}
+      <ul className="log" aria-label="Weekly plan items">
+        {planItems.map((i) => {
+          const btns = itemButtons(role, i);
+          const answer = ownerAnswer(allItems, i);
+          return (
+            <li key={i.id} className="pitem">
+              <span className="when">{weekName(i.week)}</span>
+              <span className="tx">{i.what}</span>
+              <span className={`pbadge ${ITEM_CLASS[i.status]}`}>{ITEM_LABEL[i.status]}</span>
+              {answer ? <span className={`owner-line ${answer.cls}`}>{answer.text}</span> : null}
+              {btns.length ? (
+                <span className="btns">
+                  {btns.map((b) => <button key={b.a} className="b" onClick={() => onItemAction(i, b.a)}>{b.label}</button>)}
+                </span>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+      {role === 'owner' && account.evaluation.problems.some((p) => p.actor !== 'cs') ? (
+        <>
+          <h3 style={{ marginTop: 18 }}>Needed from the account owner</h3>
+          <ul className="log" aria-label="Needed from the account owner">
+            {account.evaluation.problems.filter((p) => p.actor !== 'cs').map((p) => <li key={p.type}><span className="tx">{p.action}</span></li>)}
+          </ul>
+        </>
+      ) : null}
+      <h3 style={{ marginTop: 18 }}>Tasks</h3>
       {account.tasks.length === 0 ? <div className="note2">No tasks yet.</div> : null}
       <ul className="log">
         {account.tasks.map((t) => {
