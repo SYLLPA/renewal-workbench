@@ -1,95 +1,138 @@
 # Renewal Workbench
 
-A prototype for customer-success managers who own a portfolio of renewals and can only personally step in on a few accounts each week. All data is fictional.
+A prototype for customer-success managers who own a portfolio of renewals and can only step in personally on a few accounts each week. All data is fictional.
 
-> Status: the backend (rules, API, persistence, tests) is complete. The frontend (`frontend/`) is intentionally empty until the visual mockup is approved.
+- Live app: _TODO: add URL after deploy_
+- Live API: _TODO: add URL after deploy_ (free tier: the first request after idle can take about 50 seconds)
 
 ## Who it is for
 
 - **Buyer:** head of customer success.
-- **Primary user:** a customer-success manager with 40 accounts who can intervene in person with only **two accounts per week**.
-- **Secondary user (simulated):** an account owner who follows through on plans. Shown in the same app, always labeled as a simulation.
+- **Primary user:** a customer-success (CS) manager with 40 accounts who can visit in person only **two accounts per week**.
+- **Secondary user (simulated):** the account owner, who follows through. The app has no login: a "View as" switch stands in for a second user and an amber DEMO bar says so whenever the owner view is active.
 
 ## Business outcome and workflow replaced
 
-Outcome: the manager spends scarce in-person time on the right accounts, early enough to matter, and nothing slips through unnoticed.
-Replaced workflow: renewal dates, usage and support notes in three separate spreadsheets, cross-read by hand.
+Outcome: scarce in-person time goes to the accounts where it can still change the renewal, early enough to matter, and nothing slips through unnoticed.
+Replaced: renewal dates, usage and support notes in three separate spreadsheets, cross-read by hand every week.
 
-The app does **not** pick accounts for the manager. It shows the portfolio on a time axis, labels each account's problems and their difficulty with the rule that produced them, and lets the manager choose.
+## How it helps decide (and why it does not pick for you)
+
+The app **suggests by urgency x problem difficulty and the manager approves**. It never ranks by contract size: Atlas is the biggest account ($100k) and healthy, so it gets nothing. Each hard account (budget not approved, sponsor unreachable, critical issue) gets a suggested CS visit in its renewal week, or the nearest earlier week with a free slot. Easy problems (low or falling adoption, a minor issue) go to the account owner. Missing data becomes a task for the owner to obtain it. **Nothing is approved automatically.**
+
+Why the two-lane weekly plan exists: in-person visits are where commitments are made, so the plan makes capacity visible (two CS visits per week) and shows what the owner does around each visit. That is also why **Tasks** and **Meetings** exist: agreements made in a visit become tasks, so commitments do not live only in someone's head.
 
 ## The important trade-off
 
-In-person time is the scarce resource, so the app makes capacity explicit (two slots per week column) and routes work by difficulty: hard problems get a manager slot, easy ones go to the account owner, missing data becomes an owner task. The cost is that the routing is rule-based and deliberately simple: it will not capture nuance a human would, which is why every status shows its rule and signal values, and the manager's own interpretation lives in a separate, labeled "Hypothesis" field.
+Routing is rule-based and deliberately simple. It will miss nuance a human sees, so every status shows the exact rule and signal value that produced it, and the manager's own interpretation lives in a separate field labelled **Hypothesis, not confirmed**. Three things are kept apart on purpose:
+
+| Part | What it is |
+|---|---|
+| **Signals** (Evidence) | Observed data. Unknown values are shown as Unknown with the reason, never as 0. |
+| **Hypothesis** | The manager's interpretation. Never shown as a fact. |
+| **Plan** | What was agreed to do: intervention, owner, follow-up date, optional commitment. |
 
 ## Proposed success metric
 
 **% of accounts renewing in the next 35 days that had a timely, evidence-backed intervention or information request before renewal.**
 
-- *Timely:* a saved plan or information request exists with a follow-up date on or before the renewal date.
-- *Evidence-backed:* the record is saved alongside the signals and rule citations visible at that time (the activity log keeps this).
-- *How to measure:* for each snapshot, count accounts with renewal date within 35 days of the snapshot that have at least one non-cancelled plan or information request created before renewal; divide by all accounts in that window that had a non-healthy status or unknown data.
-- *Limitations:* this measures process coverage, not outcomes. It is correlation, not causation: it does not show that interventions caused renewals and the app makes no churn-prevention claim. Small samples (6 demo accounts) make any percentage illustrative only.
+- *Timely:* a saved plan, an approved visit or an information task exists with a date on or before the renewal date.
+- *Evidence-backed:* the record sits next to the signals and rule citations visible when it was made (the activity log keeps that trail).
+- *How to measure:* per weekly snapshot, divide accounts renewing within 35 days that have at least one such record created before renewal by all accounts in that window with a non-healthy status or unknown data.
+- *Limitations:* it measures process coverage, not outcomes. It is correlation, not causation: it does not show that interventions caused renewals, and the app makes no claim of preventing churn. With seven demo accounts any percentage is illustrative only.
 
 ## Deliberately left out
 
-Authentication, live analytics, integrations, CRM sync, real outreach, any churn model or predictive score.
+Real authentication and permissions (roles are simulated with a header, see below), live analytics, integrations, CRM sync, real outreach, any churn model or predictive score, notifications, multi-user concurrency control.
+
+## Roles (simulated, no auth)
+
+Every write needs the header `X-Demo-Role: cs | owner`; the API enforces it with `403` (the UI also hides buttons that would be refused). The header is a demo stand-in, not security.
+
+| Role | Can |
+|---|---|
+| Customer Success | approve CS-lane items, "Owner only", move items between weeks, mark CS visits done, save plan / "More information needed", edit hypothesis, update signals and resolve issues |
+| Account owner | approve owner-lane items, accept/decline an invitation to a visit, "Needs Customer Success", mark own items done |
+| Both | create tasks, log meetings, post comments, reset demo data |
+| Task assignee only | tick or reopen a task (the other role gets 403) |
+
+## Weekly plan rules
+
+Weeks are counted from the sample day: This week, Next week, In 2 weeks, In 3 weeks. Two lanes: **Customer Success** (in person, max 2 per week, a third returns `409` naming the accounts that hold the slots) and **Account owner** (no cap).
+
+Statuses: `suggested` -> `approved`; owner companion `joining` -> `accepted` or `declined`; `done`.
+
+- Approving a CS visit creates an owner companion "Joins the visit" (`joining`) in the same week. The owner accepts or declines.
+- **Owner only:** CS moves a suggested visit to the owner lane and frees the slot.
+- **Needs Customer Success:** the owner escalates an item into a CS suggestion (`409` if that week already has 2 visits).
+- **Move:** to another week of the same lane, never after the account's renewal week, respecting the CS cap. Moving a visit moves its companion. Cards move by drag and drop or by focusing them and pressing the left/right arrow keys.
+- A suggestion disappears when its account becomes healthy; an approved one stays. Reopening an issue brings a suggestion back.
 
 ## Rules and assumptions
 
-Everything below is intentional. If behavior differs from this table, it is a bug.
+Everything below is intentional. If behaviour differs from this table, it is a bug.
 
 | Area | Rule |
 |---|---|
-| Sample day | Fixed at `2026-06-01`, stored with the seed. Days to renewal are computed against it, never the real clock, so every reviewer sees the same data. |
-| Columns | This week (≤7d), Week 2 (8–14d), Week 3 (15–21d), Weeks 4–5 (22–35d), Later (36d+). An overdue renewal counts as "This week". |
-| `technical` | Open issue: critical → hard, non-critical → easy. Resolved issues are ignored. |
-| `adoption` | Adoption < 50% **or** a drop of ≥ 30 points from the previous period → easy (owner runs enablement). 49% is a problem, 50% is not. A 29-point drop is not, 30 is. |
-| `commercial` | Budget/approval pending → hard. |
-| `sponsor` | Sponsor unreachable → hard. |
-| `missing-data` | Adoption or sponsor sentiment unknown → "needs info" (neither easy nor hard). **Unknown adoption is never treated as 0**: it is not rendered, stored, sorted or scored as zero. Setting adoption to unknown requires a reason. |
-| Several problems | An account can have several; all are shown. |
-| Overall status | hard if any hard; else needs-info if any missing data; else easy if any easy; else healthy. |
-| Routing | Hard → manager in-person slot. Easy → account owner executes, manager tracks (no slot). Missing data → "More information needed" task assigned to the account owner (owner and due date required); no slot, no invented intervention. |
-| In-person slots | 2 per column, none in "Later". **A slot belongs to the week in which the in-person meeting happens (the plan's follow-up date, counted in days from the sample day), not the week of the renewal.** Reason: with the seed, no renewal week holds three hard accounts, so a per-renewal-week limit could never be reached; capacity is a calendar constraint on the manager. A done plan keeps its slot used; cancelling frees it. One active in-person plan per account. Assigning a third slot in a week returns a 409 naming the accounts that hold the slots. |
-| Intervention matching | adoption → Enablement/training session; technical → Escalate to support/engineering; commercial → Commercial conversation with sponsor/economic buyer; sponsor → Find new sponsor / executive outreach; missing-data → Fix reporting / collect data. Choosing another is allowed and saved with a warning ("does not match identified problem"). |
-| Follow-up date | Required, a real date, not before the sample day, not after the renewal date (renewal day itself is allowed). |
-| Easy problem + in-person | Rejected: easy work does not spend a manager slot. A hard problem may be saved as owner follow-through, with a warning. |
-| Status recompute | Updating a signal recomputes status server-side and returns a change notice, e.g. "Cove: Hard → Healthy because the critical issue was resolved." An open information request closes itself when the missing data is present; open plans whose problem has disappeared are flagged for review, not silently closed. |
-| Hypothesis | Free text, kept apart from observed signals and from the agreed plan. |
-| Not a prediction | Statuses are rule outputs on observed data. There is no score and no claim of preventing churn. |
+| Sample day | Fixed at `2026-12-03`, stored with the seed. Days to renewal use it, never the real clock, so every reviewer sees the same data. Header shows "Data as of Dec 3, 2026". |
+| Seed | The six accounts from the brief, plus **Grove** (an added record: $30,000, 26 days, adoption 42%, sponsor positive). None of the six originals has only an easy problem, so Grove shows the owner-only case. Owners: Ember, Cove, Drift, Atlas = Maya Chen; Beacon, Grove, Field = Leo Park. Cove also has a seeded hypothesis and a past meeting so the tabs are not empty. |
+| Renewal columns | Renews this week (<=7d), Next week (8-14d), In 2 weeks (15-21d), In 3-5 weeks (22-35d), Later (36d+). Overdue counts as this week. Planning weeks use the same boundaries; anything past day 21 is "In 3 weeks". |
+| `technical` | Open issue: critical -> hard, non-critical -> easy. Resolved issues are ignored. |
+| `adoption` | Adoption < 50% **or** a drop of >= 30 points -> easy (owner runs enablement). 49% is a problem, 50% is not; a 29-point drop is not, 30 is. |
+| `commercial` | Budget/approval pending -> hard. |
+| `sponsor` | Sponsor unreachable -> hard. |
+| `missing-data` | Adoption or sponsor sentiment unknown -> "needs info". **Unknown adoption is never treated as 0**: not rendered, stored, sorted or scored as zero. Setting it unknown requires a reason. |
+| Several problems | All are shown (Ember: budget + adoption). Overall status: hard if any hard; else needs-info if any missing data; else easy if any easy; else healthy. |
+| Who acts | Hard -> Customer Success. Easy -> account owner. Missing data -> a task for the account owner to get it; no slot, no invented intervention. |
+| Suggestions | Hard -> CS suggestion in the renewal week (or the latest earlier week with a free slot). Easy-only -> owner suggestion in the renewal week (capped at In 3 weeks). Missing data -> owner "Get usage data" this week. Healthy -> nothing. |
+| Slot week | A CS slot belongs to the week the visit happens. |
+| Plan | Intervention (the one matching the problem is suggested; another is saved with a visible "does not match identified problem" warning), owner (required), follow-up date (required, not before the sample day, not after the renewal date; the renewal day itself is allowed), commitment (optional). One current plan per account; each save is logged. |
+| More information needed | Alternative to a plan: owner (must be the account owner) and due date required. Creates an owner task and closes itself when the data is entered. |
+| Tasks | Title, assignee (CS or owner), due date (same date rule as the plan). |
+| Meetings | Date (not after renewal), notes required, attendees and agreements optional. "Create a task for each agreement" makes one task per agreement for whoever logged it, due on the meeting date (or the sample day if the meeting was earlier). |
+| Status change notice | Updating a signal recomputes status on the server and returns and logs a notice such as "Cove: Hard -> Healthy because the critical issue was resolved." |
+| Not a prediction | Statuses are rule outputs on observed data. No score, no claim of preventing churn. |
+| Simulated users | "Account owner" is labelled as a simulation everywhere it acts. Names are fictional. |
 
 ## Local setup
 
 Requires Node 22+.
 
 ```bash
-cd backend
-npm install
-npm run start:dev      # API on http://localhost:4000, in-memory MongoDB when MONGODB_URI is empty
+# API (in-memory MongoDB when MONGODB_URI is empty)
+cd backend && npm install && npm run start:dev      # http://localhost:4000
+
+# Web (second terminal)
+cd frontend && npm install && npm run dev           # http://localhost:3000
 ```
 
-- `MONGODB_URI` empty and `NODE_ENV` not `production`: the API starts an in-memory MongoDB (`mongodb-memory-server`, a dev dependency; the first run downloads a MongoDB binary). Data is lost on restart. **Production requires a real `MONGODB_URI`** and refuses to start without it.
-- Copy `backend/.env.example` to `backend/.env` to set `MONGODB_URI`, `FRONTEND_ORIGIN` (CORS) and `PORT`.
-- The seed loads automatically when the collection is empty. `POST /reset` restores it.
+- `backend/.env.example` and `frontend/.env.example` list every variable. Copy to `.env` / `.env.local` to change them.
+- With `MONGODB_URI` empty and `NODE_ENV` not `production`, the API starts an in-memory MongoDB (`mongodb-memory-server`, a dev dependency; the first run downloads a MongoDB binary). Data is lost when it stops. **Production requires a real `MONGODB_URI`** and the API refuses to start without it.
+- The seed loads automatically when the database is empty. "Reset demo data" in the header (both roles, with a confirm dialog) restores the whole initial state: accounts and signals, suggestions (nothing approved), plans, hypotheses, tasks, meetings, comments and activity.
+- `NEXT_PUBLIC_API_URL` is read at **build** time.
 
-Tests (run one at a time):
+Tests (run one suite at a time):
 
 ```bash
-cd backend
-npm test            # unit tests for the pure rules
-npm run test:e2e    # API tests against an in-memory MongoDB
+cd backend  && npm test              # unit tests for the pure rules
+cd backend  && npm run test:e2e      # API tests against an in-memory MongoDB
+cd frontend && npm run lint && npm run build
+cd backend  && npm run build && cd ../frontend && npm run build   # then:
+cd e2e      && npm install && npx playwright test                 # real browser, both servers (see note)
 ```
 
-## API
+Browser tests start the built API on :4000 and the built frontend on :3100. If Playwright's own Chromium is not installed, set `CHROMIUM_PATH` to a local Chrome/Chromium executable.
 
-`GET /health`, `GET /meta`, `GET /portfolio`, `GET /accounts`, `GET /accounts/:id`, `POST /accounts/:id/plans`, `POST /accounts/:id/info-requests`, `PATCH /accounts/:id/plans/:planId`, `PATCH /accounts/:id/hypothesis`, `PATCH /accounts/:id/signals`, `POST /reset`.
-Validation errors are `400 { message, errors: { field: message } }`; slot conflicts are `409 { code, message }`.
+## Deploy (Render)
+
+`render.yaml` declares two free web services, each with its own `rootDir` (`backend`, `frontend`). Secrets and cross-service URLs are `sync: false`: set `MONGODB_URI` (Atlas) and `FRONTEND_ORIGIN` on the API, and `NEXT_PUBLIC_API_URL` on the frontend (redeploy the frontend after changing it).
 
 ## Key engineering choices
 
-- Business rules are a pure module (`backend/src/accounts/rules.ts`): no framework, no I/O, no clock. The API returns derived status and reasons, so any client has one source of truth.
-- Writes are serialised in-process so the slot limit cannot be raced. This is correct for the single instance this prototype runs on; a multi-instance deployment would need a database-level guard.
-- Separate services deploy separately (`render.yaml`, one `rootDir` per service). Secrets use `sync: false`.
+- Business rules are a pure module (`backend/src/accounts/rules.ts`): no framework, no I/O, no clock. The API returns derived status, reasons and the action line per problem, so the UI never re-derives anything.
+- Writes are serialised in-process so the weekly cap cannot be raced. Correct for the single instance this prototype runs on; several instances would need a database-level guard.
+- Validation errors are `400 { message, errors: { field: message } }` and the UI shows them next to the field. Conflicts are `409 { code, message }`; wrong role is `403`.
+- Accessibility: semantic HTML, labelled controls, visible focus, dialogs trap focus and close on Esc, an `aria-live` region announces every action and error, nothing depends on drag alone, and colour is never the only signal (every status has text).
 
 ## How AI was used
 
@@ -97,43 +140,56 @@ TODO (JL): write this section in your own words.
 
 ## What was tested
 
-- 33 unit tests on the rules: week boundaries (7/8, 14/15, 21/22, 35/36), adoption null versus 0, adoption 49/50, drop 29/30, multiple problems, overall status, and the expected status of each of the six seeded accounts.
-- 18 end-to-end tests (supertest + in-memory MongoDB): listing, portfolio, valid plan, incomplete plan, follow-up date validation, third-slot rejection and release on cancel, easy-problem routing, mismatch warning, information request ownership, owner completion with outcome note, signal updates with change notices, unknown adoption handling, hypothesis, 404s, reset.
-- Manual smoke: production build started and queried over HTTP.
+- 43 unit tests on the rules: week boundaries (7/8, 14/15, 21/22, 35/36), adoption null vs 0, adoption 49/50, drop 29/30, multiple problems, overall status, planning weeks, action text, and the expected status of all seven seeded accounts.
+- 33 API end-to-end tests (supertest + in-memory MongoDB): seed and suggestions, Grove as owner-only, role 403s, approve with companion creation, accept and decline, owner-only, CS cap 409, move after renewal rejected, needs-CS escalation and its cap, task toggle by the wrong role, plan validation and mismatch warning, "More information needed", meetings creating tasks, comments, status-change notices, unknown adoption, reset, and a test that mutates many things and checks that reset returns the exact seed state.
+- 5 browser tests (Playwright): board and unknown adoption, open Cove, save a plan, reload and see it persist, resolve the issue and see the notice, approve and accept a visit, keyboard move and the cap message, filter empty state, reset with its confirm dialog, meeting to tasks and the assignee-only checkbox.
+- Frontend `npm run build` and `npm run lint` are clean.
 
 ## What remains untested
 
-- The frontend (not built yet).
-- Behavior against a real MongoDB Atlas cluster (tests use an in-memory server).
+- Behaviour against a real MongoDB Atlas cluster (tests use an in-memory server) and the Render deployment.
+- Screen readers (the markup follows the patterns, but nobody drove it with one), and browsers other than Chromium.
 - Concurrent writers from several instances.
+- Drag and drop in the browser is implemented but only the keyboard path is covered by the automated tests.
 
 ## Known limitations
 
-- Free hosting cold starts: the first request after idle can take tens of seconds.
-- No authentication: the "manager" and "owner" roles are labels, not permissions.
-- Dates are calendar days; no time zones.
+- Free hosting cold start (about 50 seconds on the first request after idle).
+- No authentication: roles are labels, not permissions.
+- Dates are calendar days with no time zones; "Data as of" is fixed, so the demo does not age.
+- A suggestion is created for newly raised problems only when a signal is updated, not on a schedule.
 
 ## Next steps
 
-Frontend (timeline, account detail, owner simulation) after mockup approval; Render deploy of both services; the reviewer walkthrough and manual checklist below become click-through once the UI exists.
+Real authentication and per-user ownership, a scheduled job to refresh suggestions, calendar integration for visits, and measuring the success metric above on real renewals.
 
-## Reviewer walkthrough (API level until the UI exists)
+## Reviewer walkthrough
 
-1. `GET /portfolio`: Cove is hard (critical open issue, Week 3); Drift is needs-info with adoption `null` and a reason, not 0%.
-2. `POST /accounts/cove/plans` with the technical intervention, `deliveryMode: "in-person"`, a follow-up date between 2026-06-16 and 2026-06-22: saved, slot shown in the Week 3 column.
-3. `POST /accounts/drift/info-requests` with owner Tom Okafor and a due date: a task for the owner, no slot used.
-4. `GET /accounts/cove`: the plan persists (it is stored in MongoDB, not in memory of the request).
-5. `PATCH /accounts/cove/signals` with `{"resolveIssueIds":["cove-issue-1"]}`: the response notice reads "Cove: Hard → Healthy because the critical issue was resolved."
+Feel free to change anything: **Reset demo data** in the header restores the initial state.
+
+1. Read the board. **Cove** (hard, critical issue) and **Drift** (needs info, "Usage unknown (report failed), not 0%") show the difference between a known problem and missing evidence. Atlas, the biggest account, is healthy and gets nothing.
+2. In the weekly plan, **Approve** Cove's suggested visit (In 2 weeks). The owner companion "Joins the visit" appears in the owner lane.
+3. Open Cove. Under Overview, read Evidence and "Why Hard", then try to save the plan with an empty or late date to see the field messages. Save it with a date up to Dec 24.
+4. Open Drift and choose **More information needed instead**: it becomes a task for the owner, no slot used.
+5. Log a meeting on Cove with two agreements and "Create a task for each agreement"; see them in Tasks and Activity.
+6. Reload the page: everything is still there (stored in MongoDB).
+7. On Cove, click **Resolve critical issue**: the notice reads "Cove: Hard -> Healthy because the critical issue was resolved" and the Activity tab logs it.
+8. Switch **View as: Account owner**. Accept or decline the invitation; use "Needs Customer Success" on Grove; try to tick a task assigned to Customer Success (disabled).
+9. Move Beacon to This week with the keyboard (focus its card, press left arrow), then try Cove: a third visit in a week is refused with a clear message.
+10. Click **Reset demo data**, confirm, and see "Demo data restored."
 
 ## Manual checklist
 
-- [ ] Seed shows Atlas healthy, Beacon hard, Cove hard, Drift needs-info, Ember hard, Field healthy.
-- [ ] Drift never shows 0% adoption.
-- [ ] Empty plan is rejected with field messages and nothing saved.
-- [ ] Follow-up date in the past or after renewal is rejected with an explanation.
-- [ ] A third in-person plan in one week is rejected naming the accounts holding the slots.
-- [ ] Easy problem cannot take an in-person slot.
-- [ ] A mismatched intervention saves with a warning.
-- [ ] Resolving Cove's issue produces the change notice and a log entry.
-- [ ] Plans persist after restarting against a real `MONGODB_URI`.
-- [ ] `POST /reset` restores the seed.
+- [ ] Header shows "Data as of Dec 3, 2026"; seed statuses: Atlas and Field healthy, Beacon, Cove and Ember hard, Drift needs info, Grove easy.
+- [ ] Ember's card shows both problems (budget and adoption).
+- [ ] Drift never shows 0% adoption anywhere.
+- [ ] Nothing is approved on first load.
+- [ ] Approving a CS visit creates a "joins visit" card in the owner lane; Decline strikes it through.
+- [ ] A third CS visit in one week is refused; moving after the renewal week is refused.
+- [ ] Owner view shows the DEMO bar and only owner buttons; CS-only actions return 403 via the API.
+- [ ] Plan: empty or out-of-range follow-up date shows a field message and saves nothing; a mismatched intervention saves with a warning.
+- [ ] Task checkbox is disabled for the non-assignee.
+- [ ] A search with no match shows "No accounts match these filters" and Clear filters works.
+- [ ] Reload keeps everything; Reset demo data (cancel, then confirm) restores the seed.
+- [ ] Narrow window (mobile): board in one column, weekly plan scrolls sideways, account popup full screen.
+- [ ] Keyboard only: Tab reaches cards, Enter opens the popup, Esc closes it, left/right moves a focused plan card.
