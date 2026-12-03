@@ -1,8 +1,9 @@
-# Each service deploys from its own root folder. The frontend service is added once the UI is approved.
+# Two services, each deployed from its own root folder (rootDir). Both on the free plan.
 services:
   - type: web
     name: renewal-workbench-api
     runtime: node
+    plan: free
     rootDir: backend
     buildCommand: npm ci --include=dev && npm run build
     startCommand: node dist/main.js
@@ -12,6 +13,18 @@ services:
       - key: NODE_ENV
         value: production
       - key: MONGODB_URI
-        sync: false # secret: set it in the Render dashboard
+        sync: false # secret: set it in the Render dashboard (MongoDB Atlas connection string)
       - key: FRONTEND_ORIGIN
-        sync: false # public URL of the frontend, e.g. https://renewal-workbench.onrender.com
+        sync: false # public URL of the frontend service, e.g. https://renewal-workbench.onrender.com
+
+  - type: web
+    name: renewal-workbench
+    runtime: node
+    plan: free
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    autoDeploy: true
+    envVars:
+      - key: NEXT_PUBLIC_API_URL
+        sync: false # public URL of the API service. Needed at BUILD time: redeploy the frontend after changing it.
