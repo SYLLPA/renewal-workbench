@@ -1,0 +1,17 @@
+# Each service deploys from its own root folder. The frontend service is added once the UI is approved.
+services:
+  - type: web
+    name: renewal-workbench-api
+    runtime: node
+    rootDir: backend
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: node dist/main.js
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MONGODB_URI
+        sync: false # secret: set it in the Render dashboard
+      - key: FRONTEND_ORIGIN
+        sync: false # public URL of the frontend, e.g. https://renewal-workbench.onrender.com
