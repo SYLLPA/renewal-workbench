@@ -13,6 +13,7 @@ export const ITEM_CLASS: Record<ItemStatus, string> = {
 /** The actions a role may take on a card. The server enforces the same rules (403/409). */
 export function itemButtons(role: Role, i: PlanItem): { a: Action; label: string }[] {
   const out: { a: Action; label: string }[] = [];
+  if (i.id.startsWith('pending-')) return out; // the companion card exists only until the server answers
   if (role === 'cs') {
     if (i.lane === 'cs' && i.status === 'suggested') out.push({ a: 'approve', label: 'Approve' }, { a: 'owner-only', label: 'Owner only' });
     if (i.lane === 'cs' && i.status === 'approved') out.push({ a: 'done', label: 'Mark done' });

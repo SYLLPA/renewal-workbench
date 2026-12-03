@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { api, errMessage, fmtDay, fmtDayLong, moneyFull } from '@/lib/api';
 import type { Account, ApiError, PlanItem, Portfolio, Role } from '@/lib/types';
 import { Action, ITEM_CLASS, ITEM_LABEL, itemButtons, ownerAnswer } from '@/lib/plan';
@@ -20,10 +20,15 @@ interface Props {
   /** Every write answers with the whole new portfolio; the app swaps it in, nothing is refetched. */
   onChanged: (message: string, portfolio: Portfolio) => void;
   onItemAction: (item: PlanItem, action: Action) => void;
+  /** A write found the account or the plan changed under it (404/409): the app refreshes the board from the server. */
+  onStale: () => void;
 }
+
+const StaleContext = createContext<() => void>(() => undefined);
 
 /** Runs a write, turns an API error into field errors, hands the returned portfolio to the app on success. */
 function useSubmit(role: Role, onChanged: Props['onChanged']) {
+  const onStale = useContext(StaleContext);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [general, setGeneral] = useState('');
   async function submit<T>(path: string, method: string, body: unknown, okMessage: (r: T) => string): Promise<T | null> {
@@ -37,13 +42,14 @@ function useSubmit(role: Role, onChanged: Props['onChanged']) {
       const err = e as ApiError;
       setErrors(err.errors ?? {});
       setGeneral(errMessage(e));
+      if (err.status === 404 || err.status === 409) onStale();
       return null;
     }
   }
   return { errors, general, submit, clear: () => { setErrors({}); setGeneral(''); } };
 }
 
-export default function AccountModal({ account, portfolio, role, onClose, onChanged, onItemAction }: Props) {
+export default function AccountModal({ account, portfolio, role, onClose, onChanged, onItemAction, onStale }: Props) {
   // The owner's work is the weekly-plan items and tasks: start there. Customer Success starts at the evidence.
   const [tab, setTab] = useState<Tab>(role === 'owner' ? 'tasks' : 'overview');
   const dlg = useRef<HTMLDivElement>(null);
@@ -73,6 +79,7 @@ export default function AccountModal({ account, portfolio, role, onClose, onChan
   const tabs: [Tab, string][] = [['overview', 'Overview'], ['tasks', `Tasks (${openCount})`], ['meetings', 'Meetings'], ['activity', 'Activity']];
 
   return (
+    <StaleContext.Provider value={onStale}>
     <div className="ov" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="md" role="dialog" aria-modal="true" aria-labelledby="mtitle" ref={dlg}>
         <div className="mh">
@@ -107,12 +114,13 @@ export default function AccountModal({ account, portfolio, role, onClose, onChan
         </div>
       </div>
     </div>
+    </StaleContext.Provider>
   );
 }
 
 // ---------------------------------------------------------------- Overview
 
-function Overview({ account, portfolio, role, onChanged }: Omit<Props, 'onClose' | 'onItemAction'>) {
+function Overview({ account, portfolio, role, onChanged }: Omit<Props, 'onClose' | 'onItemAction' | 'onStale'>) {
   const isCs = role === 'cs';
   const s = account.signals;
   const status = account.evaluation.status;

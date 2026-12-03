@@ -48,14 +48,24 @@ export default function App() {
   const seq = useRef(0);
   const inflight = useRef(0);
 
+  // The server is the truth. A refresh never overwrites a newer state: it is dropped if a write started or answered meanwhile.
   const load = useCallback(async () => {
+    const mark = seq.current;
     try {
-      put(await api<Portfolio>('/portfolio'));
-      setLoadError('');
+      const d = await api<Portfolio>('/portfolio');
+      if (seq.current === mark && inflight.current === 0) { put(d); setLoadError(''); }
     } catch (e) {
       setLoadError(errMessage(e));
     }
   }, [put]);
+  // A refresh is owed; it runs as soon as no write is travelling.
+  const stale = useRef(false);
+  const refreshWhenIdle = useCallback(() => {
+    stale.current = true;
+    if (inflight.current > 0) return;
+    stale.current = false;
+    void load();
+  }, [load]);
   useEffect(() => {
     let live = true;
     api<Portfolio>('/portfolio').then((d) => { if (live) put(d); }).catch((e) => { if (live) setLoadError(errMessage(e)); });
@@ -80,8 +90,8 @@ export default function App() {
 
   /**
    * One write on the weekly plan. The card changes at once (optimistic); the server's answer, which already holds
-   * the whole new portfolio, replaces it. On failure the old state comes back, and when the cause is that the plan
-   * changed under us (item gone, or no longer in the state the action needs) the board is refreshed quietly.
+   * the whole new portfolio, replaces it. After any failure the board is refreshed from the server once no write is
+   * still travelling (overlapping writes cannot be rolled back one by one).
    */
   async function planWrite(optimistic: (d: Portfolio) => Portfolio, call: () => Promise<{ message: string; portfolio: Portfolio }>, focusId?: string) {
     const snapshot = dataRef.current;
@@ -98,8 +108,11 @@ export default function App() {
       const err = e as ApiError;
       const changed = err.status === 404 || (err.status === 409 && err.code !== 'CS_CAP');
       say(changed ? 'The plan changed in the meantime. The board was refreshed.' : errMessage(e), !changed);
-      if (changed || err.status === 409) await load();
-    } finally { inflight.current--; }
+      stale.current = true; // after any failure the server decides what the board shows, once the other writes landed
+    } finally {
+      inflight.current--;
+      if (inflight.current === 0 && stale.current) refreshWhenIdle();
+    }
   }
 
   const withItems = (d: Portfolio, items: PlanItem[]): Portfolio => ({ ...d, items });
@@ -117,10 +130,10 @@ export default function App() {
 
   /** A write from the account modal already returns the whole portfolio: use it as is, no refetch. */
   const applied = useCallback((message: string, portfolio: Portfolio) => {
-    seq.current++;
-    put(portfolio);
+    if (inflight.current > 0) refreshWhenIdle(); // plan writes are still travelling: do not discard their answers
+    else { seq.current++; put(portfolio); }
     say(message);
-  }, [put, say]);
+  }, [put, say, refreshWhenIdle]);
 
   async function doReset() {
     setResetting(true);
@@ -219,7 +232,7 @@ export default function App() {
         </>
       ) : null}
 
-      {data && open ? <AccountModal key={open.id} account={open} portfolio={data} role={role} onClose={closeModal} onChanged={applied} onItemAction={itemAction} /> : null}
+      {data && open ? <AccountModal key={open.id} account={open} portfolio={data} role={role} onClose={closeModal} onChanged={applied} onStale={refreshWhenIdle} onItemAction={itemAction} /> : null}
       {confirmReset ? (
         <ConfirmDialog
           title="Reset demo data"
