@@ -214,9 +214,9 @@ describe('Renewal workbench API (e2e)', () => {
     });
     it('keeps the hypothesis apart from signals and plan', async () => {
       const res = await patch('/accounts/beacon/hypothesis', 'cs', { text: 'Champion left the company.' }).expect(200);
-      expect(res.body.hypothesis).toBe('Champion left the company.');
-      expect(res.body.signals.sponsorStatus).toBe('unreachable');
-      expect(res.body.plan).toBeNull();
+      expect(res.body.account.hypothesis).toBe('Champion left the company.');
+      expect(res.body.account.signals.sponsorStatus).toBe('unreachable');
+      expect(res.body.account.plan).toBeNull();
       await patch('/accounts/beacon/hypothesis', 'cs', { text: 'x'.repeat(1001) }).expect(400);
     });
   });
@@ -249,7 +249,7 @@ describe('Renewal workbench API (e2e)', () => {
     it('adds comments to the activity log', async () => {
       await post('/accounts/cove/comments', 'cs', { text: '   ' }).expect(400);
       const res = await post('/accounts/cove/comments', 'owner', { text: 'Sponsor confirmed by phone' }).expect(201);
-      expect(res.body.log[0]).toMatchObject({ kind: 'comment', text: 'Sponsor confirmed by phone', actor: 'Account owner (simulated)' });
+      expect(res.body.account.log[0]).toMatchObject({ kind: 'comment', text: 'Sponsor confirmed by phone', actor: 'Account owner (simulated)' });
     });
   });
 
@@ -340,6 +340,60 @@ describe('Renewal workbench API (e2e)', () => {
 
       await post('/reset', 'cs').expect(200);
       expect(strip(await portfolio())).toEqual(fresh);
+    });
+  });
+
+  describe('stable ids and self-contained responses', () => {
+    it('moving a card keeps its id, again and again, and the response carries the new state', async () => {
+      const beacon = await item('beacon');
+      const first = await patch(`/items/${beacon.id}/move`, 'cs', { week: 0 }).expect(200);
+      expect(first.body.portfolio.items.find((i: any) => i.id === beacon.id)).toMatchObject({ week: 0 });
+      const second = await patch(`/items/${beacon.id}/move`, 'cs', { week: 1 }).expect(200);
+      expect(second.body.portfolio.items.find((i: any) => i.id === beacon.id)).toMatchObject({ week: 1 });
+      const third = await patch(`/items/${beacon.id}/move`, 'cs', { week: 0 }).expect(200);
+      expect(third.body.portfolio.items.find((i: any) => i.id === beacon.id)).toMatchObject({ week: 0 });
+    });
+
+    it('ids of unchanged items survive unrelated signal changes and other accounts actions', async () => {
+      const before = Object.fromEntries((await portfolio()).items.map((i: any) => [i.accountId, i.id]));
+      await patch('/accounts/ember/signals', 'cs', { sponsorStatus: 'neutral' }).expect(200);
+      await post(`/items/${before.cove}/approve`, 'cs').expect(200);
+      await post('/accounts/beacon/comments', 'cs', { text: 'hi' }).expect(201);
+      const after = (await portfolio()).items;
+      for (const [acc, id] of Object.entries(before)) expect(after.find((i: any) => i.id === id)?.accountId).toBe(acc);
+    });
+
+    it('every mutation answers with the portfolio the next GET would return', async () => {
+      const cove = await item('cove');
+      const answers: any[] = [];
+      answers.push((await post(`/items/${cove.id}/approve`, 'cs').expect(200)).body.portfolio);
+      answers.push((await post('/accounts/cove/plan', 'cs', plan()).expect(201)).body.portfolio);
+      expect(answers[1]).toEqual(await portfolio());
+      const t = await post('/accounts/cove/tasks', 'owner', { title: 'T', assignee: 'owner', due: '2026-12-20' }).expect(201);
+      expect(t.body.portfolio).toEqual(await portfolio());
+      const tg = await patch(`/accounts/cove/tasks/${t.body.task.id}`, 'owner', { done: true }).expect(200);
+      expect(tg.body.portfolio).toEqual(await portfolio());
+      const sg = await patch('/accounts/cove/signals', 'cs', { resolveIssueIds: ['cove-issue-1'] }).expect(200);
+      expect(sg.body.portfolio).toEqual(await portfolio());
+      const mv = await patch(`/items/${(await item('beacon')).id}/move`, 'cs', { week: 0 }).expect(200);
+      expect(mv.body.portfolio).toEqual(await portfolio());
+      expect(answers[0].items.find((i: any) => i.id === cove.id).status).toBe('approved');
+    });
+
+    it('reset answers with exactly what the next GET returns', async () => {
+      await post(`/items/${(await item('cove')).id}/approve`, 'cs');
+      const res = await post('/reset', 'cs').expect(200);
+      expect(res.body).toEqual(await portfolio());
+    });
+
+    it('a missing item is a 404 with a stable code, a stale action is a 409', async () => {
+      const gone = await post('/items/does-not-exist/approve', 'cs').expect(404);
+      expect(gone.body.code).toBe('ITEM_NOT_FOUND');
+      const cove = await item('cove');
+      await post(`/items/${cove.id}/approve`, 'cs').expect(200);
+      expect((await post(`/items/${cove.id}/approve`, 'cs').expect(409)).body.code).toBe('NOT_SUGGESTED');
+      await post('/reset', 'cs').expect(200);
+      expect((await patch(`/items/${cove.id}/move`, 'cs', { week: 1 }).expect(404)).body.code).toBe('ITEM_NOT_FOUND');
     });
   });
 

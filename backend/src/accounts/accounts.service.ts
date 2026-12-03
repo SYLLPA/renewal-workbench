@@ -10,31 +10,33 @@ import {
   planWeekForDays, routingForProblem, Signals, WEEKS,
 } from './rules';
 import { OWNERS, renewalDateFor, SAMPLE_DAY, SEED_ACCOUNTS } from './seed';
+import { accountOf, State, touch } from './state';
 
 const STATUS_LABEL = { hard: 'Hard', 'needs-info': 'Needs info', easy: 'Easy', healthy: 'Healthy' } as const;
 const SYSTEM = 'System';
 
 @Injectable()
 export class AccountsService implements OnModuleInit {
+  private sampleDayCache: string | null = null;
+
   constructor(
     @InjectModel('Account') private readonly accounts: Model<any>,
+    @InjectModel('Item') private readonly itemModel: Model<any>,
     @InjectModel('Meta') private readonly meta: Model<any>,
     private readonly items: ItemsService,
     private readonly lock: LockService,
   ) {}
 
   async onModuleInit() {
-    if ((await this.accounts.countDocuments()) === 0) await this.seed();
+    if ((await this.accounts.countDocuments()) === 0) await this.writeSeed();
   }
 
   // ---------- seed / reset ----------
 
-  private async seed() {
+  /** The whole demo state, built in memory: no database access. */
+  private buildSeed(): State {
     const day = SAMPLE_DAY;
-    await this.accounts.deleteMany({});
-    await this.meta.deleteMany({});
-    await this.items.clear();
-    await this.meta.create({ _id: 'meta', sampleDay: day });
+    const st: State = { sampleDay: day, accounts: [], items: [], itemOps: [], dirty: new Set() };
     const raws = SEED_ACCOUNTS.map((s) => {
       const raw: any = {
         _id: s.id, name: s.name, acvUsd: s.acvUsd, renewalDate: renewalDateFor(s), accountOwner: s.accountOwner,
@@ -45,25 +47,74 @@ export class AccountsService implements OnModuleInit {
       pushLog(raw, day, SYSTEM, 'system', `Account loaded (data as of ${day}).`);
       return { raw, days: s.daysToRenewal };
     });
+    st.accounts = raws.map((r) => r.raw);
     // Nearest renewals first so they get the earliest free slots.
     for (const { raw } of [...raws].sort((a, b) => a.days - b.days)) {
-      await this.items.ensureSuggestions(raw, evaluate(raw.signals), day);
+      this.items.ensureSuggestions(st, raw, evaluate(raw.signals));
     }
-    await this.accounts.insertMany(raws.map((r) => r.raw));
+    st.itemOps = [];
+    return st;
+  }
+
+  /** Replaces the stored state with a fresh seed: 2 sequential steps (clear, then insert), 6 operations in all. */
+  private async writeSeed(): Promise<State> {
+    const st = this.buildSeed();
+    await Promise.all([this.accounts.deleteMany({}), this.itemModel.deleteMany({}), this.meta.deleteMany({})]);
+    await Promise.all([
+      this.accounts.insertMany(st.accounts),
+      this.itemModel.insertMany(st.items),
+      this.meta.insertMany([{ _id: 'meta', sampleDay: st.sampleDay }]),
+    ]);
+    this.sampleDayCache = st.sampleDay;
+    return st;
   }
 
   reset() {
-    return this.lock.run(async () => {
-      await this.seed();
-      return this.buildPortfolio();
-    });
+    return this.lock.run(async () => this.buildPortfolio(await this.writeSeed()));
   }
 
   // ---------- read models ----------
 
   private async sampleDay(): Promise<string> {
+    if (this.sampleDayCache) return this.sampleDayCache;
     const m = await this.meta.findById('meta').lean<any>();
-    return m?.sampleDay ?? SAMPLE_DAY;
+    this.sampleDayCache = m?.sampleDay ?? SAMPLE_DAY;
+    return this.sampleDayCache!;
+  }
+
+  /** One parallel read: all accounts and all plan items. */
+  private async load(): Promise<State> {
+    const [sampleDay, accounts, items] = await Promise.all([
+      this.sampleDay(),
+      this.accounts.find().lean<any[]>(),
+      this.itemModel.find().lean<any[]>(),
+    ]);
+    return { sampleDay, accounts, items, itemOps: [], dirty: new Set() };
+  }
+
+  /** Writes back what the request changed: item operations and the touched accounts, in parallel. */
+  private async commit(st: State) {
+    const writes: Promise<unknown>[] = [];
+    if (st.itemOps.length) writes.push(this.itemModel.bulkWrite(st.itemOps, { ordered: true }));
+    if (st.dirty.size) {
+      writes.push(this.accounts.bulkWrite(
+        st.accounts.filter((a) => st.dirty.has(a._id)).map((a) => ({ replaceOne: { filter: { _id: a._id }, replacement: a } })),
+      ));
+    }
+    await Promise.all(writes);
+  }
+
+  /**
+   * Every write goes through here: lock, load once, change in memory (nothing is written if this throws),
+   * write back in bulk, and answer with the new portfolio computed from the same in-memory state.
+   */
+  private mutate<R extends object>(fn: (st: State) => R) {
+    return this.lock.run(async () => {
+      const st = await this.load();
+      const result = fn(st);
+      await this.commit(st);
+      return { ...result, portfolio: this.buildPortfolio(st) };
+    });
   }
 
   private view(raw: any, sampleDay: string) {
@@ -103,14 +154,13 @@ export class AccountsService implements OnModuleInit {
   }
 
   /** Reads go through the write lock too, so nobody sees an empty or half-built portfolio during a reset. */
-  portfolio() { return this.lock.run(() => this.buildPortfolio()); }
+  portfolio() { return this.lock.run(async () => this.buildPortfolio(await this.load())); }
 
-  private async buildPortfolio() {
-    const sampleDay = await this.sampleDay();
-    const raws = await this.accounts.find().lean<any[]>();
-    const byId = new Map(raws.map((r) => [r._id as string, r]));
-    const items = await this.items.list();
-    const views = raws.map((r) => this.view(r, sampleDay)).sort((a, b) => a.daysToRenewal - b.daysToRenewal);
+  private buildPortfolio(st: State) {
+    const sampleDay = st.sampleDay;
+    const byId = new Map(st.accounts.map((r) => [r._id as string, r]));
+    const items = [...st.items].sort((a, b) => a.order - b.order);
+    const views = st.accounts.map((r) => this.view(r, sampleDay)).sort((a, b) => a.daysToRenewal - b.daysToRenewal);
     return {
       sampleDay,
       csCap: CS_CAP,
@@ -127,25 +177,21 @@ export class AccountsService implements OnModuleInit {
     return (await this.portfolio()).accounts;
   }
 
-  getAccount(id: string) { return this.lock.run(() => this.readAccount(id)); }
-
-  private async readAccount(id: string) {
-    const sampleDay = await this.sampleDay();
-    const raw = await this.accounts.findById(id).lean<any>();
-    if (!raw) throw new NotFoundException(`Account "${id}" not found.`);
-    return this.view(raw, sampleDay);
+  /** One operation: the account document alone. */
+  getAccount(id: string) {
+    return this.lock.run(async () => {
+      const [sampleDay, raw] = await Promise.all([this.sampleDay(), this.accounts.findById(id).lean<any>()]);
+      if (!raw) throw new NotFoundException(`Account "${id}" not found.`);
+      return this.view(raw, sampleDay);
+    });
   }
 
   // ---------- helpers ----------
 
-  private async load(id: string) {
-    const raw = await this.accounts.findById(id).lean<any>();
+  private account(st: State, id: string) {
+    const raw = accountOf(st, id);
     if (!raw) throw new NotFoundException(`Account "${id}" not found.`);
     return raw;
-  }
-
-  private save(raw: any) {
-    return this.accounts.replaceOne({ _id: raw._id }, raw);
   }
 
   /** Date rule shared by plan follow-up, task due and information-request due: required, real, within [sample day, renewal]. */
@@ -159,38 +205,37 @@ export class AccountsService implements OnModuleInit {
 
   // ---------- weekly plan actions ----------
 
-  async itemAction(id: string, action: 'approve' | 'owner-only' | 'needs-cs' | 'accept' | 'decline' | 'done', role: Role) {
-    return this.lock.run(async () => {
+  itemAction(id: string, action: 'approve' | 'owner-only' | 'needs-cs' | 'accept' | 'decline' | 'done', role: Role) {
+    return this.mutate((st) => {
       const res =
-        action === 'approve' ? await this.items.approve(id, role)
-        : action === 'owner-only' ? await this.items.ownerOnly(id, role)
-        : action === 'needs-cs' ? await this.items.needsCs(id, role)
-        : action === 'accept' ? await this.items.respond(id, role, true)
-        : action === 'decline' ? await this.items.respond(id, role, false)
-        : await this.items.done(id, role);
-      return this.afterItem(res, role);
+        action === 'approve' ? this.items.approve(st, id, role)
+        : action === 'owner-only' ? this.items.ownerOnly(st, id, role)
+        : action === 'needs-cs' ? this.items.needsCs(st, id, role)
+        : action === 'accept' ? this.items.respond(st, id, role, true)
+        : action === 'decline' ? this.items.respond(st, id, role, false)
+        : this.items.done(st, id, role);
+      return this.afterItem(st, res, role);
     });
   }
 
   moveItem(id: string, week: number, role: Role) {
-    return this.lock.run(async () => this.afterItem(await this.items.move(id, week, role), role));
+    return this.mutate((st) => this.afterItem(st, this.items.move(st, id, week, role), role));
   }
 
-  private async afterItem(res: { accountId: string; text: string; kind: string; message: string }, role: Role) {
-    const raw = await this.load(res.accountId);
-    const sampleDay = await this.sampleDay();
-    pushLog(raw, sampleDay, ROLE_LABEL[role], res.kind, res.text);
-    await this.save(raw);
-    return { message: `${raw.name}: ${res.message}`, portfolio: await this.buildPortfolio() };
+  private afterItem(st: State, res: { accountId: string; text: string; kind: string; message: string }, role: Role) {
+    const raw = this.account(st, res.accountId);
+    pushLog(raw, st.sampleDay, ROLE_LABEL[role], res.kind, res.text);
+    touch(st, raw);
+    return { message: `${raw.name}: ${res.message}` };
   }
 
   // ---------- plan, hypothesis ----------
 
   savePlan(accountId: string, dto: SavePlanDto, role: Role) {
-    return this.lock.run(async () => {
+    return this.mutate((st) => {
       requireRole(role, 'cs', 'save the plan');
-      const raw = await this.load(accountId);
-      const sampleDay = await this.sampleDay();
+      const raw = this.account(st, accountId);
+      const sampleDay = st.sampleDay;
       const ev = evaluate(raw.signals);
       const errors: Record<string, string> = {};
       this.checkDue(errors, 'followUpDate', dto.followUpDate, sampleDay, raw.renewalDate, 'Follow-up date');
@@ -212,16 +257,16 @@ export class AccountsService implements OnModuleInit {
       };
       pushLog(raw, sampleDay, ROLE_LABEL[role], 'plan',
         `Plan saved: ${dto.intervention}, owner ${dto.owner}, follow-up ${dto.followUpDate}${raw.plan.commitment ? `, commitment: ${raw.plan.commitment}` : ''}.${matches ? '' : ' Warning: does not match identified problem.'}`);
-      await this.save(raw);
-      return { warnings, account: await this.readAccount(accountId) };
+      touch(st, raw);
+      return { warnings, account: this.view(raw, sampleDay) };
     });
   }
 
   saveInfoRequest(accountId: string, dto: InfoRequestDto, role: Role) {
-    return this.lock.run(async () => {
+    return this.mutate((st) => {
       requireRole(role, 'cs', 'record a "More information needed" request');
-      const raw = await this.load(accountId);
-      const sampleDay = await this.sampleDay();
+      const raw = this.account(st, accountId);
+      const sampleDay = st.sampleDay;
       const ev = evaluate(raw.signals);
       const errors: Record<string, string> = {};
       if (!dto.missing || dto.missing.trim().length < 5) errors.missing = 'Describe what information is missing (at least 5 characters).';
@@ -237,28 +282,28 @@ export class AccountsService implements OnModuleInit {
         createdAt: new Date().toISOString(), doneAt: null,
       }];
       pushLog(raw, sampleDay, ROLE_LABEL[role], 'plan', `More information needed: "${missing}". Task assigned to ${dto.owner}, due ${dto.due}. No intervention planned.`);
-      await this.save(raw);
-      return { warnings: [] as string[], account: await this.readAccount(accountId) };
+      touch(st, raw);
+      return { warnings: [] as string[], account: this.view(raw, sampleDay) };
     });
   }
 
   setHypothesis(accountId: string, text: string, role: Role) {
-    return this.lock.run(async () => {
+    return this.mutate((st) => {
       requireRole(role, 'cs', 'edit the hypothesis');
-      const raw = await this.load(accountId);
+      const raw = this.account(st, accountId);
       raw.hypothesis = text;
-      pushLog(raw, await this.sampleDay(), ROLE_LABEL[role], 'hypothesis', text.trim() ? 'Hypothesis updated (not confirmed).' : 'Hypothesis cleared.');
-      await this.save(raw);
-      return this.readAccount(accountId);
+      pushLog(raw, st.sampleDay, ROLE_LABEL[role], 'hypothesis', text.trim() ? 'Hypothesis updated (not confirmed).' : 'Hypothesis cleared.');
+      touch(st, raw);
+      return { account: this.view(raw, st.sampleDay) };
     });
   }
 
   // ---------- tasks, meetings, comments ----------
 
   createTask(accountId: string, dto: CreateTaskDto, role: Role) {
-    return this.lock.run(async () => {
-      const raw = await this.load(accountId);
-      const sampleDay = await this.sampleDay();
+    return this.mutate((st) => {
+      const raw = this.account(st, accountId);
+      const sampleDay = st.sampleDay;
       const errors: Record<string, string> = {};
       if (!dto.title || dto.title.trim() === '') errors.title = 'Task title is required.';
       this.checkDue(errors, 'due', dto.due, sampleDay, raw.renewalDate, 'Due date');
@@ -266,29 +311,29 @@ export class AccountsService implements OnModuleInit {
       const task = { id: randomUUID(), title: dto.title.trim(), assignee: dto.assignee, due: dto.due, done: false, source: 'manual', createdAt: new Date().toISOString(), doneAt: null };
       raw.tasks = [...(raw.tasks ?? []), task];
       pushLog(raw, sampleDay, ROLE_LABEL[role], 'task', `Task created for ${dto.assignee === 'cs' ? 'Customer Success' : raw.accountOwner}: ${task.title} (due ${task.due}).`);
-      await this.save(raw);
-      return { task, account: await this.readAccount(accountId) };
+      touch(st, raw);
+      return { task, account: this.view(raw, sampleDay) };
     });
   }
 
   toggleTask(accountId: string, taskId: string, done: boolean, role: Role) {
-    return this.lock.run(async () => {
-      const raw = await this.load(accountId);
+    return this.mutate((st) => {
+      const raw = this.account(st, accountId);
       const task = (raw.tasks ?? []).find((t: any) => t.id === taskId);
-      if (!task) throw new NotFoundException('Task not found.');
+      if (!task) throw new NotFoundException({ statusCode: 404, code: 'TASK_NOT_FOUND', message: 'Task not found.' });
       requireRole(role, task.assignee as Role, 'tick this task. It is assigned to the other role, and only the assignee can mark it done or reopen it');
       task.done = done;
       task.doneAt = done ? new Date().toISOString() : null;
-      pushLog(raw, await this.sampleDay(), ROLE_LABEL[role], 'task', `Task ${done ? 'done' : 'reopened'}: ${task.title}.`);
-      await this.save(raw);
-      return { task, account: await this.readAccount(accountId) };
+      pushLog(raw, st.sampleDay, ROLE_LABEL[role], 'task', `Task ${done ? 'done' : 'reopened'}: ${task.title}.`);
+      touch(st, raw);
+      return { task, account: this.view(raw, st.sampleDay) };
     });
   }
 
   createMeeting(accountId: string, dto: MeetingDto, role: Role) {
-    return this.lock.run(async () => {
-      const raw = await this.load(accountId);
-      const sampleDay = await this.sampleDay();
+    return this.mutate((st) => {
+      const raw = this.account(st, accountId);
+      const sampleDay = st.sampleDay;
       const errors: Record<string, string> = {};
       if (!dto.date || parseDay(dto.date) === null) errors.date = 'Meeting date is required (a real date).';
       else if (dto.date > raw.renewalDate) errors.date = `Meeting date cannot be after the renewal date (${raw.renewalDate}).`;
@@ -308,28 +353,28 @@ export class AccountsService implements OnModuleInit {
         }
       }
       pushLog(raw, sampleDay, ROLE_LABEL[role], 'meeting', `Meeting logged (${dto.date})${created ? `: ${created} task${created > 1 ? 's' : ''} created from agreements` : ''}.`);
-      await this.save(raw);
-      return { meeting, tasksCreated: created, account: await this.readAccount(accountId) };
+      touch(st, raw);
+      return { meeting, tasksCreated: created, account: this.view(raw, sampleDay) };
     });
   }
 
   addComment(accountId: string, dto: CommentDto, role: Role) {
-    return this.lock.run(async () => {
-      const raw = await this.load(accountId);
+    return this.mutate((st) => {
+      const raw = this.account(st, accountId);
       if (!dto.text || dto.text.trim() === '') fail({ text: 'Write a comment first.' }, 'Nothing was saved.');
-      pushLog(raw, await this.sampleDay(), ROLE_LABEL[role], 'comment', dto.text.trim());
-      await this.save(raw);
-      return this.readAccount(accountId);
+      pushLog(raw, st.sampleDay, ROLE_LABEL[role], 'comment', dto.text.trim());
+      touch(st, raw);
+      return { account: this.view(raw, st.sampleDay) };
     });
   }
 
   // ---------- signals ----------
 
   updateSignals(accountId: string, dto: UpdateSignalsDto, role: Role) {
-    return this.lock.run(async () => {
+    return this.mutate((st) => {
       requireRole(role, 'cs', 'update signals or resolve issues');
-      const raw = await this.load(accountId);
-      const sampleDay = await this.sampleDay();
+      const raw = this.account(st, accountId);
+      const sampleDay = st.sampleDay;
       const before: Evaluation = evaluate(raw.signals);
       const s = raw.signals as Signals;
       const errors: Record<string, string> = {};
@@ -389,15 +434,15 @@ export class AccountsService implements OnModuleInit {
       }
       pushLog(raw, sampleDay, ROLE_LABEL[role], 'status',
         `${before.status !== after.status ? 'Status changed: ' : ''}${message.replace(`${raw.name}: `, '')}${autoClosed.length ? ' The "More information needed" task was closed automatically.' : ''}`);
-      await this.items.ensureSuggestions(raw, after, sampleDay);
-      await this.save(raw);
+      this.items.ensureSuggestions(st, raw, after);
+      touch(st, raw);
       return {
         notice: {
           message, from: before.status, to: after.status, changed: before.status !== after.status,
           cleared: [...beforeTypes].filter((t) => !afterTypes.has(t)), raised: [...afterTypes].filter((t) => !beforeTypes.has(t)),
           autoClosedTaskIds: autoClosed,
         },
-        account: await this.readAccount(accountId),
+        account: this.view(raw, sampleDay),
       };
     });
   }
