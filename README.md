@@ -2,8 +2,7 @@
 
 A prototype for customer-success managers who own a portfolio of renewals and can only step in personally on a few accounts each week. All data is fictional.
 
-- Live app: _TODO: add URL after deploy_
-- Live API: _TODO: add URL after deploy_ (free tier: the first request after idle can take about 50 seconds)
+- Live app (UI and API on one URL): _TODO: add URL after deploy_
 
 ## Who it is for
 
@@ -94,45 +93,70 @@ Everything below is intentional. If behaviour differs from this table, it is a b
 | Not a prediction | Statuses are rule outputs on observed data. No score, no claim of preventing churn. |
 | Simulated users | "Account owner" is labelled as a simulation everywhere it acts. Names are fictional. |
 
+## Architecture
+
+**One service.** The Next.js frontend is built as a static export (`frontend/out`, plain HTML, JS and CSS) and the NestJS server serves it and the API from the same origin:
+
+```
+browser --- GET /            -> NestJS serves frontend/out/index.html (static files)
+        --- /api/*           -> NestJS controllers -> MongoDB
+```
+
+Why: one deploy, one cold start, one URL, and no CORS in production (the app calls `/api` on its own origin). The frontend only does client-side fetches, so a static export loses nothing. The cost is that the two halves ship together: a frontend change redeploys the API. Everything under `/api` is JSON, including 404s.
+
+Routes: `GET /api/health`, `/api/portfolio`, `/api/accounts`, `/api/accounts/:id`; `POST /api/items/:id/{approve,owner-only,needs-cs,accept,decline,done}`, `PATCH /api/items/:id/move`; `POST /api/accounts/:id/{plan,info-request,tasks,meetings,comments}`, `PATCH /api/accounts/:id/{hypothesis,signals,tasks/:taskId}`; `POST /api/reset`. Writes need the `X-Demo-Role` header. Validation errors are `400 { message, errors: { field: message } }`, conflicts `409 { code, message }`, wrong role `403`.
+
 ## Local setup
 
 Requires Node 22+.
 
-```bash
-# API (in-memory MongoDB when MONGODB_URI is empty)
-cd backend && npm install && npm run start:dev      # http://localhost:4000
+**Production-like, one command (one server on http://localhost:4000):**
 
-# Web (second terminal)
-cd frontend && npm install && npm run dev           # http://localhost:3000
+```bash
+npm run build     # frontend: npm ci + static export; backend: npm ci + build
+npm start         # node backend/dist/main.js  (in-memory MongoDB when MONGODB_URI is empty)
 ```
 
-- `backend/.env.example` and `frontend/.env.example` list every variable. Copy to `.env` / `.env.local` to change them.
-- With `MONGODB_URI` empty and `NODE_ENV` not `production`, the API starts an in-memory MongoDB (`mongodb-memory-server`, a dev dependency; the first run downloads a MongoDB binary). Data is lost when it stops. **Production requires a real `MONGODB_URI`** and the API refuses to start without it.
+**Split development (hot reload for both):**
+
+```bash
+cd backend  && npm install && npm run start:dev   # API on http://localhost:4000/api
+cd frontend && npm install && npm run dev         # UI on http://localhost:3000, calls the API above
+```
+
+- In split mode the API enables CORS for `http://localhost:3000` by default outside production (override with `FRONTEND_ORIGIN`), and `frontend/.env.development` points `next dev` at `http://localhost:4000/api` through `NEXT_PUBLIC_API_URL`.
+- In production the frontend calls `/api` on its own origin: leave `NEXT_PUBLIC_API_URL` and `FRONTEND_ORIGIN` unset.
+- The static folder is resolved relative to the backend (`frontend/out`); set `STATIC_DIR` to use another folder. If it does not exist the server logs a warning and serves the API only.
+- With `MONGODB_URI` empty and `NODE_ENV` not `production`, the API starts an in-memory MongoDB (`mongodb-memory-server`, a dev dependency; the first run downloads a MongoDB binary). Data is lost when it stops. **Production requires a real `MONGODB_URI`** (include the database name) and the API refuses to start without it.
 - The seed loads automatically when the database is empty. "Reset demo data" in the header (both roles, with a confirm dialog) restores the whole initial state: accounts and signals, suggestions (nothing approved), plans, hypotheses, tasks, meetings, comments and activity.
-- `NEXT_PUBLIC_API_URL` is read at **build** time. `next dev` defaults to `http://localhost:4000`; a production build fails if it is unset.
+- Request bodies are limited to 100 kb.
 
 Tests (run one suite at a time):
 
 ```bash
 cd backend  && npm test              # unit tests for the pure rules
-cd backend  && npm run test:e2e      # API tests against an in-memory MongoDB
+cd backend  && npm run test:e2e      # API tests against an in-memory MongoDB, plus static serving
 cd frontend && npm run lint
-cd backend  && npm run build
-cd frontend && NEXT_PUBLIC_API_URL=http://localhost:4000 npm run build   # required: production builds fail without it
-cd e2e      && npm install && npx playwright test                       # real browser, both servers (see note)
+npm run build                        # from the repo root, then:
+cd e2e      && npm install && npx playwright test    # real browser against the single built server
 ```
 
-Browser tests start the built API on :4000 and the built frontend on :3100. If Playwright's own Chromium is not installed, set `CHROMIUM_PATH` to a local Chrome/Chromium executable.
+Browser tests start the built server on :4000. If Playwright's own Chromium is not installed, set `CHROMIUM_PATH` to a local Chrome/Chromium executable.
 
 ## Deploy (Render)
 
-`render.yaml` declares two free web services, each with its own `rootDir` (`backend`, `frontend`) and `NODE_VERSION=22`. Secrets and cross-service URLs are `sync: false`, so order matters because each service needs the other's public URL:
+`render.yaml` declares **one** web service on the `starter` plan (a starter instance does not sleep, so there is no cold start). Settings, if you create it by hand:
 
-1. **API first.** Set `MONGODB_URI` to a MongoDB Atlas connection string **that includes the database name** (for example `mongodb+srv://user:pass@cluster.example.mongodb.net/renewal-workbench`). Leave `FRONTEND_ORIGIN` empty for now; note the API's public URL once it is live.
-2. **Frontend second.** Set `NEXT_PUBLIC_API_URL` to the API's public URL (no trailing slash). It is inlined at build time and a production build **fails** without it, so changing it requires a redeploy of the frontend.
-3. **Back to the API.** Set `FRONTEND_ORIGIN` to the frontend's public URL (comma-separate several origins; trailing slashes are ignored) and redeploy the API. In production the API refuses to start without `FRONTEND_ORIGIN` or `MONGODB_URI`.
+| Setting | Value |
+|---|---|
+| Build command | `cd frontend && npm ci --include=dev && npm run build && cd ../backend && npm ci --include=dev && npm run build` |
+| Start command | `node backend/dist/main.js` |
+| Health check path | `/api/health` |
+| Environment | `NODE_ENV=production`, `NODE_VERSION=22`, `MONGODB_URI` (secret) |
 
-Atlas: under Network Access, allow the hosting provider's outbound addresses. On a free tier those addresses change, so a prototype usually allows `0.0.0.0/0` and relies on a strong database password; do not do that for real data.
+Steps: create a MongoDB Atlas cluster, set `MONGODB_URI` to its connection string **including the database name** (for example `mongodb+srv://user:pass@cluster.example.mongodb.net/renewal-workbench`), deploy. That is all: there is no second service, no CORS setting and no URL to wire between services. `--include=dev` is needed because `NODE_ENV=production` would otherwise skip the TypeScript toolchain during the build.
+
+Atlas: under Network Access, allow the hosting provider's outbound addresses. Those addresses change, so a prototype usually allows `0.0.0.0/0` and relies on a strong database password; do not do that for real data.
 
 ### Shared demo state
 
@@ -152,9 +176,9 @@ TODO (JL): write this section in your own words.
 ## What was tested
 
 - 43 unit test cases (one suite file) on the rules: week boundaries (7/8, 14/15, 21/22, 35/36), adoption null vs 0, adoption 49/50, drop 29/30, multiple problems, overall status, planning weeks, action text, and the expected status of all seven seeded accounts.
-- 40 API end-to-end test cases (supertest + in-memory MongoDB): seed and suggestions, Grove as owner-only, role 403s, approve with companion creation, accept and decline, owner-only, CS cap 409, move after renewal rejected, needs-CS escalation and its cap, task toggle by the wrong role, plan validation and mismatch warning, "More information needed", meetings creating tasks, comments, status-change notices, unknown adoption, reset, a test that mutates many things and checks that reset returns the exact seed state, suggestion hygiene (missing data on a hard account, easy to hard and back, a handed-over visit, a done visit), reads during a concurrent reset, free-text bounds and the production CORS check.
+- 41 API end-to-end test cases (supertest + in-memory MongoDB; every route under `/api`): seed and suggestions, Grove as owner-only, role 403s, approve with companion creation, accept and decline, owner-only, CS cap 409, move after renewal rejected, needs-CS escalation and its cap, task toggle by the wrong role, plan validation and mismatch warning, "More information needed", meetings creating tasks, comments, status-change notices, unknown adoption, reset, a test that mutates many things and checks that reset returns the exact seed state, suggestion hygiene (missing data on a hard account, easy to hard and back, a handed-over visit, a done visit), reads during a concurrent reset, free-text bounds, the CORS configuration, and static serving (`/` returns the frontend, `/api/*` stays JSON including 404s).
 - 5 browser test cases (Playwright): board and unknown adoption, open Cove, save a plan, reload and see it persist, resolve the issue and see the notice, approve and accept a visit, keyboard move and the cap message, filter empty state, reset with its confirm dialog, meeting to tasks and the assignee-only checkbox.
-- Frontend `npm run lint` and `npm run build` are clean, and both services install from their lock files with `npm ci` on Node 22.
+- Frontend `npm run lint` and the static export build are clean, and both packages install from their lock files with `npm ci` on Node 22.
 
 ## What remains untested
 
@@ -165,7 +189,7 @@ TODO (JL): write this section in your own words.
 
 ## Known limitations
 
-- Free hosting cold start (about 50 seconds on the first request after idle).
+- On a free hosting plan the first request after idle can take about 50 seconds (the starter plan in `render.yaml` does not sleep).
 - No authentication: roles are labels, not permissions.
 - Dates are calendar days with no time zones; "Data as of" is fixed, so the demo does not age.
 - A suggestion is created for newly raised problems only when a signal is updated, not on a schedule.
