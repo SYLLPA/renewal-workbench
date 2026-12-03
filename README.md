@@ -61,7 +61,7 @@ Weeks are counted from the sample day: This week, Next week, In 2 weeks, In 3 we
 
 Statuses: `suggested` -> `approved`; owner companion `joining` -> `accepted` or `declined`; `done`.
 
-- Approving a CS visit creates an owner companion "Joins the visit" (`joining`) in the same week. The owner accepts or declines.
+- Approving a CS visit creates an owner companion "Joins the visit" (`joining`) in the same week. The owner accepts or declines. Colour means confirmation: dashed = suggested, **amber = awaiting owner** (the invitation is unanswered), green = confirmed (approved, or accepted: "Joins visit"). The Customer Success card of the visit also says "Owner: pending / accepted / declined".
 - **Owner only:** CS moves a suggested visit to the owner lane and frees the slot.
 - **Needs Customer Success:** the owner escalates an item into a CS suggestion (`409` if that week already has 2 visits).
 - **Move:** to another week of the same lane, never after the account's renewal week, respecting the CS cap. Moving a visit moves its companion. Cards move by drag and drop or by focusing them and pressing the left/right arrow keys.
@@ -162,6 +162,26 @@ Atlas: under Network Access, allow the hosting provider's outbound addresses. Th
 
 The deployed demo uses **one shared database**. Every reviewer sees and edits the same data, and **Reset demo data restores the seed for everyone**. Reset runs inside the API's write lock and reads wait for it, so nobody sees an empty or half-built portfolio while it runs, but changes made by someone else at that moment are lost.
 
+## Performance
+
+The hosted demo is only as fast as its database is close. **Put the MongoDB cluster in the same region as the Render service** (a cross-ocean hop costs ~170 ms per Mongo operation, paid again for every operation done in sequence).
+
+The API was reshaped so an action costs few, parallel operations. Measured as Mongo operations per request (mongoose debug, test `backend/test/roundtrips.e2e-spec.ts`, which fails if a budget is exceeded):
+
+| Action | Before | After | Sequential steps now |
+|---|---|---|---|
+| Portfolio read | 3 | 2 | 1 |
+| Approve | 9 | 4 | 2 |
+| Accept / decline | 8 | 4 | 2 |
+| Owner only | 8 | 4 | 2 |
+| Needs Customer Success | 9 | 4 | 2 |
+| Move | 11 | 4 | 2 |
+| Save plan | 5 | 3 | 2 |
+| Toggle task | 5 | 3 | 2 |
+| Reset | 23 | 6 | 2 |
+
+How: a write loads accounts and plan items in one parallel read, changes them in memory (suggestions are recomputed only for the affected account), writes back with `bulkWrite`, and answers with the new portfolio computed from the same memory, so the browser never refetches. The seed is built in memory and written with `insertMany`. The sample day is cached. The UI applies the answer directly and updates cards optimistically (rolling back with an error message on failure), so a click feels instant even when the database is far.
+
 ## Key engineering choices
 
 - Business rules are a pure module (`backend/src/accounts/rules.ts`): no framework, no I/O, no clock. The API returns derived status, reasons and the action line per problem, so the UI never re-derives anything.
@@ -176,8 +196,9 @@ TODO (JL): write this section in your own words.
 ## What was tested
 
 - 43 unit test cases (one suite file) on the rules: week boundaries (7/8, 14/15, 21/22, 35/36), adoption null vs 0, adoption 49/50, drop 29/30, multiple problems, overall status, planning weeks, action text, and the expected status of all seven seeded accounts.
-- 41 API end-to-end test cases (supertest + in-memory MongoDB; every route under `/api`): seed and suggestions, Grove as owner-only, role 403s, approve with companion creation, accept and decline, owner-only, CS cap 409, move after renewal rejected, needs-CS escalation and its cap, task toggle by the wrong role, plan validation and mismatch warning, "More information needed", meetings creating tasks, comments, status-change notices, unknown adoption, reset, a test that mutates many things and checks that reset returns the exact seed state, suggestion hygiene (missing data on a hard account, easy to hard and back, a handed-over visit, a done visit), reads during a concurrent reset, free-text bounds, the CORS configuration, and static serving (`/` returns the frontend, `/api/*` stays JSON including 404s).
-- 5 browser test cases (Playwright): board and unknown adoption, open Cove, save a plan, reload and see it persist, resolve the issue and see the notice, approve and accept a visit, keyboard move and the cap message, filter empty state, reset with its confirm dialog, meeting to tasks and the assignee-only checkbox.
+- 46 API end-to-end test cases (supertest + in-memory MongoDB; every route under `/api`): seed and suggestions, Grove as owner-only, role 403s, approve with companion creation, accept and decline, owner-only, CS cap 409, move after renewal rejected, needs-CS escalation and its cap, task toggle by the wrong role, plan validation and mismatch warning, "More information needed", meetings creating tasks, comments, status-change notices, unknown adoption, reset, a test that mutates many things and checks that reset returns the exact seed state, suggestion hygiene (missing data on a hard account, easy to hard and back, a handed-over visit, a done visit), reads during a concurrent reset, ids that never change when a card moves, every write answering with exactly the portfolio the next read returns (reset included), a stale item id giving a 404/409 with a stable code, free-text bounds, the CORS configuration, and static serving (`/` returns the frontend, `/api/*` stays JSON including 404s).
+- 10 Mongo round-trip test cases (one per endpoint, with a budget each; see Performance).
+- 9 browser test cases (Playwright): amber "awaiting owner" then green "joins visit", reset then two keyboard moves with no error, a plan changed by someone else (friendly message, board refreshed), the owner modal opening on Tasks with the weekly-plan items, board and unknown adoption, open Cove, save a plan, reload and see it persist, resolve the issue and see the notice, approve and accept a visit, keyboard move and the cap message, filter empty state, reset with its confirm dialog, meeting to tasks and the assignee-only checkbox.
 - Frontend `npm run lint` and the static export build are clean, and both packages install from their lock files with `npm ci` on Node 22.
 
 ## What remains untested
@@ -219,7 +240,7 @@ Feel free to change anything: **Reset demo data** in the header restores the ini
 - [ ] Ember's card shows both problems (budget and adoption).
 - [ ] Drift never shows 0% adoption anywhere.
 - [ ] Nothing is approved on first load.
-- [ ] Approving a CS visit creates a "joins visit" card in the owner lane; Decline strikes it through.
+- [ ] Approving a CS visit creates an amber "awaiting owner" card in the owner lane; Accept turns it green ("joins visit"); Decline strikes it through.
 - [ ] A third CS visit in one week is refused; moving after the renewal week is refused.
 - [ ] Owner view shows the DEMO bar and only owner buttons; CS-only actions return 403 via the API.
 - [ ] Plan: empty or out-of-range follow-up date shows a field message and saves nothing; a mismatched intervention saves with a warning.
