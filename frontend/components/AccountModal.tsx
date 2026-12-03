@@ -1,8 +1,8 @@
 'use client';
 
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, errMessage, fmtDay, fmtDayLong, moneyFull } from '@/lib/api';
-import type { Account, ApiError, PlanItem, Portfolio, Role } from '@/lib/types';
+import type { Account, ApiError, PlanItem, Portfolio, Problem, Role } from '@/lib/types';
 import { Action, ITEM_CLASS, ITEM_LABEL, itemButtons, ownerAnswer } from '@/lib/plan';
 import { STATUS_TAG } from './Board';
 import { Field } from './Field';
@@ -10,6 +10,7 @@ import { Field } from './Field';
 type Tab = 'overview' | 'tasks' | 'meetings' | 'activity';
 const WEEK_NAMES = ['This week', 'Next week', 'In 2 weeks', 'In 3 weeks'];
 const weekName = (w: number) => WEEK_NAMES[w] ?? `Week ${w}`;
+type Tone = 'bad' | 'ok' | 'neu';
 const SPONSOR: Record<string, string> = { positive: 'Positive', neutral: 'Neutral', unreachable: 'Unreachable', unknown: 'Unknown' };
 
 interface Props {
@@ -157,6 +158,14 @@ function Overview({ account, portfolio, role, onChanged }: Omit<Props, 'onClose'
   const hyp = useSubmit(role, onChanged);
   const [hypText, setHypText] = useState(account.hypothesis);
   const [hypOk, setHypOk] = useState('');
+  const hypRef = useRef<HTMLTextAreaElement>(null);
+  // Starts about two lines tall and grows with the text (the user can still drag it taller).
+  useLayoutEffect(() => {
+    const el = hypRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight + 2}px`;
+  }, [hypText]);
 
   // plan
   const planSub = useSubmit(role, onChanged);
@@ -190,28 +199,32 @@ function Overview({ account, portfolio, role, onChanged }: Omit<Props, 'onClose'
     if (res) { setPlanOk(`Task created for ${account.accountOwner}. They can see it in the owner view.`); setInfoMode(false); }
   }
 
+  const planTag = account.plan ? 'Saved' : 'No plan yet';
+  const isSuggested = !!intervention && intervention === suggested?.recommendedIntervention;
+
   const planSection = (
-      <div className="ms wide">
-        <h3>Plan · what we agreed to do</h3>
-        <div className="note2" style={{ margin: '-4px 0 6px' }}>The action for this account before renewal: what, when to check back, and any commitment made to the customer.</div>
-        {account.plan ? (
-          <div className="notice" style={{ background: '#F7F6F3', color: '#2F3437' }}>
-            <b>Saved plan:</b>{' '}
-            {account.plan.kind === 'info-request'
-              ? `More information needed: “${account.plan.missing}”. Task for ${account.plan.owner}, due ${fmtDay(account.plan.followUpDate)}.`
-              : `${account.plan.intervention}. Owner ${account.plan.owner}, follow-up ${fmtDay(account.plan.followUpDate)}${account.plan.commitment ? `, commitment: ${account.plan.commitment}` : ''}.`}
-            {!account.plan.matchesProblem ? <div className="warn">This intervention does not match the identified problem.</div> : null}
-          </div>
-        ) : null}
-        {isCs && !infoMode ? (
-          <form onSubmit={savePlan} noValidate>
-            <Field id="pl-int" label="Intervention" error={planSub.errors.intervention}>
-              <select id="pl-int" value={intervention} onChange={(e) => setIntervention(e.target.value)} aria-invalid={!!planSub.errors.intervention}>
-                <option value="">Choose an intervention</option>
-                {recommendedAll.map((v) => <option key={v} value={v}>{v}{v === suggested?.recommendedIntervention ? ' (suggested)' : ''}</option>)}
-              </select>
-            </Field>
-            {intervention && !matches ? <div className="warn" role="status">Does not match identified problem. {suggested ? `Suggested: ${suggested.recommendedIntervention}.` : `${account.name} has no active problem.`} You can still save it.</div> : null}
+    <section className="ovw-plan" aria-label="Plan">
+      <div className="ovw-h"><h3>Plan · what we agreed</h3><span className={`ovw-state${account.plan ? ' on' : ''}`}>{planTag}</span></div>
+      <div className="note2 ovw-lead">The action for this account before renewal: what, when to check back, and any commitment made to the customer.</div>
+      {account.plan ? (
+        <div className="notice ovw-saved">
+          <b>Saved plan:</b>{' '}
+          {account.plan.kind === 'info-request'
+            ? `More information needed: “${account.plan.missing}”. Task for ${account.plan.owner}, due ${fmtDay(account.plan.followUpDate)}.`
+            : `${account.plan.intervention}. Owner ${account.plan.owner}, follow-up ${fmtDay(account.plan.followUpDate)}${account.plan.commitment ? `, commitment: ${account.plan.commitment}` : ''}.`}
+          {!account.plan.matchesProblem ? <div className="warn">This intervention does not match the identified problem.</div> : null}
+        </div>
+      ) : null}
+      {isCs && !infoMode ? (
+        <form onSubmit={savePlan} noValidate>
+          <Field id="pl-int" label="Intervention" error={planSub.errors.intervention} aside={isSuggested ? <span className="ovw-chip">Suggested</span> : undefined}>
+            <select id="pl-int" value={intervention} onChange={(e) => setIntervention(e.target.value)} aria-invalid={!!planSub.errors.intervention}>
+              <option value="">Choose an intervention</option>
+              {recommendedAll.map((v) => <option key={v} value={v}>{v}{v === suggested?.recommendedIntervention ? ' (suggested)' : ''}</option>)}
+            </select>
+          </Field>
+          {intervention && !matches ? <div className="warn" role="status">Does not match identified problem. {suggested ? `Suggested: ${suggested.recommendedIntervention}.` : `${account.name} has no active problem.`} You can still save it.</div> : null}
+          <div className="ovw-two">
             <Field id="pl-owner" label="Owner" error={planSub.errors.owner}>
               <select id="pl-owner" value={planOwner} onChange={(e) => setPlanOwner(e.target.value)} aria-invalid={!!planSub.errors.owner}>
                 {portfolio.owners.map((o) => <option key={o}>{o}</option>)}
@@ -219,40 +232,45 @@ function Overview({ account, portfolio, role, onChanged }: Omit<Props, 'onClose'
             </Field>
             <Field id="pl-date" label="Follow-up date" error={planSub.errors.followUpDate}>
               <input id="pl-date" type="date" min={minDay} max={account.renewalDate} value={followUp} onChange={(e) => setFollowUp(e.target.value)} aria-invalid={!!planSub.errors.followUpDate} aria-describedby="pl-date-hint" />
+              <div className="note2" id="pl-date-hint">Between {fmtDay(minDay)} and renewal ({fmtDay(account.renewalDate)})</div>
             </Field>
-            <div className="note2" id="pl-date-hint">Must be between {fmtDay(minDay)} and the renewal date ({fmtDay(account.renewalDate)}).</div>
-            <Field id="pl-com" label="Commitment (optional)" error={planSub.errors.commitment}>
-              <input id="pl-com" type="text" value={commitment} onChange={(e) => setCommitment(e.target.value)} placeholder="e.g. fix ETA agreed; extras negotiated after renewal" />
-            </Field>
+          </div>
+          <Field id="pl-com" label="Commitment (optional)" error={planSub.errors.commitment}>
+            <input id="pl-com" type="text" value={commitment} onChange={(e) => setCommitment(e.target.value)} placeholder="e.g. fix ETA agreed; extras negotiated after renewal" />
+          </Field>
+          <div className="ovw-actions">
             <button className="pbtn" type="submit">Save plan</button>
-            {hasMissing ? <button className="gbtn" type="button" style={{ marginTop: 10 }} onClick={() => { setInfoMode(true); planSub.clear(); setPlanOk(''); }}>More information needed instead</button> : null}
-            {planSub.general ? <div className="err" role="alert">{planSub.general}</div> : null}
-          </form>
-        ) : null}
-        {isCs && infoMode ? (
-          <form onSubmit={saveInfo} noValidate>
-            <div className="note2">Missing data is not an intervention. This creates a task for the account owner to obtain it; nothing else is invented.</div>
-            <Field id="in-missing" label="What is missing?" error={planSub.errors.missing}>
-              <input id="in-missing" type="text" value={missing} onChange={(e) => setMissing(e.target.value)} placeholder="e.g. Weekly active users for the last 4 weeks" aria-invalid={!!planSub.errors.missing} />
-            </Field>
-            <div className="kv"><span>Assigned to</span><span>{account.accountOwner} (account owner)</span></div>
-            {planSub.errors.owner ? <div className="err" role="alert">{planSub.errors.owner}</div> : null}
-            <Field id="in-due" label="Due date" error={planSub.errors.due}>
-              <input id="in-due" type="date" min={minDay} max={account.renewalDate} value={infoDue} onChange={(e) => setInfoDue(e.target.value)} aria-invalid={!!planSub.errors.due} />
-            </Field>
+            {hasMissing ? <button className="gbtn" type="button" onClick={() => { setInfoMode(true); planSub.clear(); setPlanOk(''); }}>More information needed instead</button> : null}
+          </div>
+          {planSub.general ? <div className="err" role="alert">{planSub.general}</div> : null}
+        </form>
+      ) : null}
+      {isCs && infoMode ? (
+        <form onSubmit={saveInfo} noValidate>
+          <div className="note2">Missing data is not an intervention. This creates a task for the account owner to obtain it; nothing else is invented.</div>
+          <Field id="in-missing" label="What is missing?" error={planSub.errors.missing}>
+            <input id="in-missing" type="text" value={missing} onChange={(e) => setMissing(e.target.value)} placeholder="e.g. Weekly active users for the last 4 weeks" aria-invalid={!!planSub.errors.missing} />
+          </Field>
+          <div className="kv"><span>Assigned to</span><span>{account.accountOwner} (account owner)</span></div>
+          {planSub.errors.owner ? <div className="err" role="alert">{planSub.errors.owner}</div> : null}
+          <Field id="in-due" label="Due date" error={planSub.errors.due}>
+            <input id="in-due" type="date" min={minDay} max={account.renewalDate} value={infoDue} onChange={(e) => setInfoDue(e.target.value)} aria-invalid={!!planSub.errors.due} />
+          </Field>
+          <div className="ovw-actions">
             <button className="pbtn" type="submit">Create task for the owner</button>
             <button className="gbtn" type="button" onClick={() => { setInfoMode(false); planSub.clear(); }}>Cancel</button>
-            {planSub.general ? <div className="err" role="alert">{planSub.general}</div> : null}
-          </form>
-        ) : null}
-        {warnings.map((w) => <div className="warn" role="status" key={w}>{w}</div>)}
-        {planOk ? <div className="okmsg" role="status">{planOk}</div> : null}
-      </div>
+          </div>
+          {planSub.general ? <div className="err" role="alert">{planSub.general}</div> : null}
+        </form>
+      ) : null}
+      {warnings.map((w) => <div className="warn" role="status" key={w}>{w}</div>)}
+      {planOk ? <div className="okmsg" role="status">{planOk}</div> : null}
+    </section>
   );
 
   const ownerPlan = (
-    <div className="ms wide" data-testid="owner-plan">
-      <h3>Plan</h3>
+    <section className="ovw-plan" data-testid="owner-plan" aria-label="Plan">
+      <div className="ovw-h"><h3>Plan</h3><span className={`ovw-state${account.plan ? ' on' : ''}`}>{planTag}</span></div>
       {account.plan ? (
         <div>
           {account.plan.kind === 'info-request'
@@ -261,82 +279,131 @@ function Overview({ account, portfolio, role, onChanged }: Omit<Props, 'onClose'
           {!account.plan.matchesProblem ? <div className="warn">This intervention does not match the identified problem.</div> : null}
         </div>
       ) : <div className="note2">No plan saved yet. Customer Success saves it.</div>}
-    </div>
+    </section>
   );
 
+  // Signal tiles: the dot says what the RULES concluded, never a guess. Unknown stays neutral, not green.
+  const problemOf = (t: Problem['type']) => account.evaluation.problems.some((p) => p.type === t);
+  const adoptionUnknown = s.adoptionCurrent === null;
+  const drop = s.adoptionCurrent !== null && s.adoptionPrevious !== null ? s.adoptionPrevious - s.adoptionCurrent : 0;
+  const openIssue = issues.some((i) => i.status === 'open');
+  const tiles: { key: string; label: string; tone: Tone; value: React.ReactNode }[] = [
+    {
+      key: 'adoption', label: 'Adoption · weekly', tone: adoptionUnknown ? 'neu' : problemOf('adoption') ? 'bad' : 'ok',
+      value: adoptionUnknown
+        ? <span className="unk">Unknown{s.adoptionUnknownReason ? ` (${s.adoptionUnknownReason})` : ''}</span>
+        : <>{s.adoptionCurrent}%{drop !== 0 ? <small className={drop > 0 ? 'ovw-down' : 'ovw-up'}>{drop > 0 ? '↓' : '↑'} {Math.abs(drop)} pts<span className="sr"> (was {s.adoptionPrevious}%)</span></small> : null}</>,
+    },
+    {
+      key: 'support', label: 'Support', tone: problemOf('technical') ? 'bad' : openIssue ? 'neu' : 'ok',
+      value: issues.length === 0 ? 'No issues' : issues.map((i) => (i.status === 'open' ? `1 ${i.severity} issue open` : `resolved: ${i.title}`)).join('; '),
+    },
+    {
+      key: 'sponsor', label: 'Sponsor', tone: s.sponsorStatus === 'unreachable' ? 'bad' : s.sponsorStatus === 'positive' ? 'ok' : 'neu',
+      value: s.sponsorStatus === 'unknown' ? <span className="unk">Unknown</span> : SPONSOR[s.sponsorStatus],
+    },
+    {
+      key: 'budget', label: 'Budget approval', tone: s.budgetApprovalPending ? 'bad' : 'ok',
+      value: s.budgetApprovalPending ? 'Pending' : 'Nothing pending reported',
+    },
+  ];
+  const checks = account.evaluation.checks;
+  const failed = checks.filter((c) => c.outcome === 'problem').length;
+  const problems = account.evaluation.problems;
+
   return (
-    <div className="mb">
-      {!isCs ? ownerPlan : null}
-      <div className="ms l">
-        <h3>Evidence · observed</h3>
-        {notice ? <div className="notice" role="status">{notice}</div> : null}
-        <div className="kv"><span>Adoption (weekly active)</span>
-          <span>
-            {s.adoptionCurrent === null
-              ? <span className="unk">Unknown{s.adoptionUnknownReason ? ` (${s.adoptionUnknownReason})` : ''}</span>
-              : <>{s.adoptionCurrent}%{s.adoptionPrevious !== null && s.adoptionPrevious !== s.adoptionCurrent ? <span className="mono"> (was {s.adoptionPrevious}%)</span> : null}</>}
-          </span>
-        </div>
-        <div className="kv"><span>Support</span>
-          <span>{issues.length === 0 ? 'No issues' : issues.map((i) => `${i.status === 'open' ? '1 ' + i.severity + ' issue open' : 'resolved: ' + i.title}`).join('; ')}</span></div>
-        <div className="kv"><span>Sponsor</span>
-          <span>{s.sponsorStatus === 'unknown' ? <span className="unk">Unknown</span> : SPONSOR[s.sponsorStatus]}</span></div>
-        <div className="kv"><span>Budget approval</span><span>{s.budgetApprovalPending ? 'Pending' : 'Nothing pending reported'}</span></div>
-        <div className="kv"><span>Why “{statusName}”</span>
-          <span>{account.evaluation.problems.length ? account.evaluation.problems.map((p) => p.action).join(' · ') : 'No problem found'}</span></div>
-        <ul className="why-list" aria-label={`Rules behind ${statusName}`}>
-          {account.evaluation.checks.map((c, i) => (
-            <li key={i} className={c.outcome === 'problem' ? 'p' : c.outcome === 'unknown' ? 'u' : ''}>{c.text}</li>
-          ))}
-        </ul>
-        {isCs ? (
-          <div>
-            {issues.filter((i) => i.status === 'open').map((i) => (
-              <button key={i.id} className="gbtn" onClick={() => updateSignals({ resolveIssueIds: [i.id] })}>Resolve {i.severity} issue</button>
-            ))}
-            {issues.filter((i) => i.status === 'resolved').map((i) => (
-              <button key={i.id} className="gbtn" onClick={() => updateSignals({ reopenIssueIds: [i.id] })}>Reopen “{i.title}”</button>
-            ))}
-            <button className="gbtn" aria-expanded={sigOpen} onClick={() => { setSigOpen(!sigOpen); sig.clear(); }}>Update a signal</button>
+    <div className="ovw">
+      <section className={`ovw-why ${status}`} aria-label={`Why ${statusName}`}>
+        <span className="ovw-k">Why {statusName}</span>
+        {problems.length === 0 ? <span className="ovw-none">No problem found</span> : problems.map((p, i) => {
+          const at = p.action.indexOf(': ');
+          const head = at > 0 ? p.action.slice(0, at) : p.action;
+          const to = at > 0 ? p.action.slice(at + 2) : '';
+          return (
+            <span className="ovw-p" key={p.type}>
+              <span className="ovw-n" aria-hidden="true">{i + 1}</span>
+              <span><b>{head}</b>{to ? <span className="ovw-to">{to}</span> : null}</span>
+            </span>
+          );
+        })}
+      </section>
+
+      <div className="ovw-cols">
+        <div className="ovw-left">
+          <div className="ovw-h">
+            <h3>Evidence · observed</h3>
+            {isCs ? <button className="gbtn ovw-act" aria-expanded={sigOpen} onClick={() => { setSigOpen(!sigOpen); sig.clear(); }}>Update a signal</button> : null}
           </div>
-        ) : <div className="note2">Only Customer Success updates signals.</div>}
-        {sig.general && !sigOpen ? <div className="err" role="alert">{sig.general}</div> : null}
-        {isCs && sigOpen ? (
-          <form className="formbox" onSubmit={sendSignal} noValidate>
-            <Field id="sg-adopt" label="Adoption, weekly active licensed users % (0 to 100)" error={sig.errors.adoptionCurrent}>
-              <input id="sg-adopt" type="number" min={0} max={100} value={adopt} disabled={adoptUnknown} onChange={(e) => setAdopt(e.target.value)} aria-invalid={!!sig.errors.adoptionCurrent} />
-            </Field>
-            <label className="tk"><input type="checkbox" checked={adoptUnknown} onChange={(e) => setAdoptUnknown(e.target.checked)} /> Adoption is unknown (this is never stored as 0%)</label>
-            {adoptUnknown ? (
-              <Field id="sg-reason" label="Why is it unknown?" error={sig.errors.adoptionUnknownReason}>
-                <input id="sg-reason" type="text" value={adoptReason} onChange={(e) => setAdoptReason(e.target.value)} placeholder="e.g. report failed" aria-invalid={!!sig.errors.adoptionUnknownReason} />
+          {notice ? <div className="notice" role="status">{notice}</div> : null}
+          <div className="ovw-tiles">
+            {tiles.map((t) => (
+              <div key={t.key} className={`ovw-tile ${t.tone}`}>
+                <div className="ovw-tl"><i className="ovw-dot" aria-hidden="true" />{t.label}</div>
+                <div className="ovw-tv">{t.value}</div>
+              </div>
+            ))}
+          </div>
+          {isCs ? (
+            <div className="ovw-issues">
+              {issues.filter((i) => i.status === 'open').map((i) => (
+                <button key={i.id} className="gbtn" onClick={() => updateSignals({ resolveIssueIds: [i.id] })}>Resolve {i.severity} issue</button>
+              ))}
+              {issues.filter((i) => i.status === 'resolved').map((i) => (
+                <button key={i.id} className="gbtn" onClick={() => updateSignals({ reopenIssueIds: [i.id] })}>Reopen “{i.title}”</button>
+              ))}
+            </div>
+          ) : <div className="note2">Only Customer Success updates signals.</div>}
+          {sig.general && !sigOpen ? <div className="err" role="alert">{sig.general}</div> : null}
+          {isCs && sigOpen ? (
+            <form className="formbox" onSubmit={sendSignal} noValidate>
+              <Field id="sg-adopt" label="Adoption, weekly active licensed users % (0 to 100)" error={sig.errors.adoptionCurrent}>
+                <input id="sg-adopt" type="number" min={0} max={100} value={adopt} disabled={adoptUnknown} onChange={(e) => setAdopt(e.target.value)} aria-invalid={!!sig.errors.adoptionCurrent} />
               </Field>
-            ) : null}
-            <Field id="sg-sponsor" label="Sponsor" error={sig.errors.sponsorStatus}>
-              <select id="sg-sponsor" value={sponsor} onChange={(e) => setSponsor(e.target.value as typeof sponsor)}>
-                {Object.entries(SPONSOR).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-              </select>
-            </Field>
-            <label className="tk" style={{ marginTop: 8 }}><input type="checkbox" checked={budget} onChange={(e) => setBudget(e.target.checked)} /> Budget approval is pending</label>
-            <button className="pbtn" type="submit">Save signal</button>
-            <button className="gbtn" type="button" onClick={() => { setSigOpen(false); sig.clear(); }}>Cancel</button>
-            {sig.general ? <div className="err" role="alert">{sig.general}</div> : null}
-          </form>
-        ) : null}
-      </div>
+              <label className="tk"><input type="checkbox" checked={adoptUnknown} onChange={(e) => setAdoptUnknown(e.target.checked)} /> Adoption is unknown (this is never stored as 0%)</label>
+              {adoptUnknown ? (
+                <Field id="sg-reason" label="Why is it unknown?" error={sig.errors.adoptionUnknownReason}>
+                  <input id="sg-reason" type="text" value={adoptReason} onChange={(e) => setAdoptReason(e.target.value)} placeholder="e.g. report failed" aria-invalid={!!sig.errors.adoptionUnknownReason} />
+                </Field>
+              ) : null}
+              <Field id="sg-sponsor" label="Sponsor" error={sig.errors.sponsorStatus}>
+                <select id="sg-sponsor" value={sponsor} onChange={(e) => setSponsor(e.target.value as typeof sponsor)}>
+                  {Object.entries(SPONSOR).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </Field>
+              <label className="tk" style={{ marginTop: 8 }}><input type="checkbox" checked={budget} onChange={(e) => setBudget(e.target.checked)} /> Budget approval is pending</label>
+              <button className="pbtn" type="submit">Save signal</button>
+              <button className="gbtn" type="button" onClick={() => { setSigOpen(false); sig.clear(); }}>Cancel</button>
+              {sig.general ? <div className="err" role="alert">{sig.general}</div> : null}
+            </form>
+          ) : null}
 
-      <div className="ms">
-        <h3>Hypothesis · not confirmed</h3>
-        <label htmlFor="hyp" className="sr">Hypothesis</label>
-        <textarea id="hyp" rows={5} value={hypText} readOnly={!isCs} onChange={(e) => { setHypText(e.target.value); setHypOk(''); }} aria-describedby="hyp-note" aria-invalid={!!hyp.errors.text} />
-        {hyp.errors.text ? <div className="err" role="alert">{hyp.errors.text}</div> : null}
-        <div className="note2" id="hyp-note">Your interpretation. Never shown as a fact.{!isCs ? ' Only Customer Success edits it.' : ''}</div>
-        {isCs ? <button className="gbtn" onClick={async () => { const r = await hyp.submit(`/accounts/${account.id}/hypothesis`, 'PATCH', { text: hypText }, () => 'Hypothesis saved (not confirmed).'); if (r) setHypOk('Hypothesis saved.'); }}>Save hypothesis</button> : null}
-        {hypOk ? <div className="okmsg" role="status">{hypOk}</div> : null}
-        {hyp.general && !hyp.errors.text ? <div className="err" role="alert">{hyp.general}</div> : null}
-      </div>
+          <details className="ovw-rules">
+            <summary>How the status was computed · {failed} of {checks.length} rules failed</summary>
+            <ul className="why-list" aria-label={`Rules behind ${statusName}`}>
+              {checks.map((c, i) => (
+                <li key={i} className={c.outcome === 'problem' ? 'p' : c.outcome === 'unknown' ? 'u' : ''}>
+                  <span className="ovw-ic" aria-hidden="true">{c.outcome === 'problem' ? '✕' : c.outcome === 'unknown' ? '?' : '✓'}</span>{c.text}
+                </li>
+              ))}
+            </ul>
+          </details>
 
-      {isCs ? planSection : null}
+          <div className="ovw-hyp">
+            <div className="ovw-h"><h3>Likely cause · hypothesis</h3><span className="ovw-tag">Not confirmed</span></div>
+            <label htmlFor="hyp" className="sr">Hypothesis</label>
+            <textarea id="hyp" ref={hypRef} rows={2} value={hypText} readOnly={!isCs} placeholder={isCs ? 'Your reading of the situation…' : ''} onChange={(e) => { setHypText(e.target.value); setHypOk(''); }} aria-describedby="hyp-note" aria-invalid={!!hyp.errors.text} />
+            {hyp.errors.text ? <div className="err" role="alert">{hyp.errors.text}</div> : null}
+            <div className="ovw-hrow">
+              <span className="note2" id="hyp-note">Never shown as a fact.{!isCs ? ' Only Customer Success edits it.' : ''}</span>
+              {isCs ? <button className="gbtn" onClick={async () => { const r = await hyp.submit(`/accounts/${account.id}/hypothesis`, 'PATCH', { text: hypText }, () => 'Hypothesis saved (not confirmed).'); if (r) setHypOk('Hypothesis saved.'); }}>Save hypothesis</button> : null}
+            </div>
+            {hypOk ? <div className="okmsg" role="status">{hypOk}</div> : null}
+            {hyp.general && !hyp.errors.text ? <div className="err" role="alert">{hyp.general}</div> : null}
+          </div>
+        </div>
+
+        {isCs ? planSection : ownerPlan}
+      </div>
     </div>
   );
 }

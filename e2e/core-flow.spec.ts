@@ -23,11 +23,22 @@ test('board shows the portfolio and never renders unknown adoption as 0%', async
   await expect(page.getByRole('group', { name: 'Customer Success, This week' }).getByText('suggested')).toBeVisible();
 });
 
+test('Ember overview folds the rules away and says how many failed', async ({ page }) => {
+  await board(page, 'Ember').click();
+  const dlg = page.getByRole('dialog', { name: 'Ember' });
+  const rules = dlg.locator('details.ovw-rules');
+  await expect(rules).not.toHaveAttribute('open', '');
+  await expect(rules.locator('summary')).toHaveText('How the status was computed · 2 of 5 rules failed');
+  await expect(dlg.getByText('↓ 5 pts')).toBeVisible();
+  await rules.locator('summary').click();
+  await expect(rules.getByText('R-ADOPT-LOW: adoption 35% is below 50%.')).toBeVisible();
+});
+
 test('open Cove, save a plan, reload, it persists; then resolve the issue and see the status change', async ({ page }) => {
   await board(page, 'Cove').click();
   const dlg = page.getByRole('dialog', { name: 'Cove' });
   await expect(dlg).toBeVisible();
-  await expect(dlg.getByText('Why “Hard”')).toBeVisible();
+  await expect(dlg.getByText('Why Hard')).toBeVisible();
 
   // validation first: nothing saved
   await dlg.getByRole('button', { name: 'Save plan' }).click();
@@ -179,9 +190,9 @@ test('account owner: the modal opens on Tasks with the weekly-plan items, plan s
   await expect(list).toContainText('approved');
   await list.getByRole('button', { name: 'Mark done' }).click();
   await expect(list).toContainText('done');
-  // Overview: the plan summary leads, and there is no empty form area
+  // Overview: the read-only plan summary sits in the plan column, and there is no empty form area
   await dlg.getByRole('tab', { name: 'Overview' }).click();
-  const first = dlg.locator('.mb > .ms').first();
+  const first = dlg.locator('.ovw-cols > :last-child');
   await expect(first).toHaveAttribute('data-testid', 'owner-plan');
   await expect(first).toContainText('No plan saved yet');
   await expect(dlg.getByRole('button', { name: 'Save plan' })).toHaveCount(0);
